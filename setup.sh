@@ -243,13 +243,19 @@ fi
 # ── Run the TUI configurator ───────────────────────────────────────────────────
 CONFIG_FILE="$HOME/.setup.conf"
 
-ohai "Launching configuration wizard..."
-bash "$CONFIGURE_SH" "$CONFIG_FILE"
-CONFIGURE_EXIT=$?
+# restore.sh has already imported the keys and written the settings; the
+# wizard would ask every question again and overwrite them.
+if [[ "${UBUNTU_SETUP_RESTORED:-false}" == true && -s "$CONFIG_FILE" ]]; then
+    info "Using the settings restored by restore.sh; the configuration wizard is skipped."
+else
+    ohai "Launching configuration wizard..."
+    bash "$CONFIGURE_SH" "$CONFIG_FILE"
+    CONFIGURE_EXIT=$?
 
-if [[ $CONFIGURE_EXIT -ne 0 ]]; then
-    warn "configure.sh exited with code $CONFIGURE_EXIT. Setup aborted."
-    exit "$CONFIGURE_EXIT"
+    if [[ $CONFIGURE_EXIT -ne 0 ]]; then
+        warn "configure.sh exited with code $CONFIGURE_EXIT. Setup aborted."
+        exit "$CONFIGURE_EXIT"
+    fi
 fi
 
 if [[ ! -f "$CONFIG_FILE" ]]; then

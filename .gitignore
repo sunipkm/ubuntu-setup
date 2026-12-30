@@ -3,3 +3,12 @@
 Thumbs.db
 *.tar.gz
 dotfiles_installer.sh
+
+# backup.py: generated files (autoinstall.yaml holds a password hash), its
+# virtual environment, and caches
+autoinstall.yaml
+*.bundle.gpg
+*.tar.zst.gpg
+.venv/
+__pycache__/
+.ruff_cache/

@@ -1,5 +1,6 @@
 ahnafnafee.postscript-preview
 alefragnani.read-only-indicator
+astral-sh.ty
 bbenoist.doxygen
 charliermarsh.ruff
 cpmcgrath.codealignment-vscode
@@ -31,7 +32,6 @@ ms-dotnettools.csharp
 ms-dotnettools.vscode-dotnet-runtime
 ms-python.debugpy
 ms-python.python
-ms-python.vscode-pylance
 ms-python.vscode-python-envs
 ms-toolsai.jupyter
 ms-toolsai.jupyter-keymap

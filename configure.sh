@@ -345,6 +345,7 @@ INSTALL_RUST_NIGHTLY=false
 INSTALL_CROSS=false
 INSTALL_TYPST=false
 INSTALL_NODEJS=false
+INSTALL_TECTONIC=true   # on everywhere: default LaTeX Workshop recipe, and headless builds
 
 if $IS_INTERACTIVE; then
     INSTALL_VSCODE=true
@@ -364,6 +365,7 @@ while true; do
     _ty=$( $INSTALL_TYPST        && echo on || echo off)
     _cx=$( $INSTALL_CROSS        && echo on || echo off)
     _nj=$( $INSTALL_NODEJS       && echo on || echo off)
+    _tc=$( $INSTALL_TECTONIC     && echo on || echo off)
 
     dialog --backtitle "ubuntu-setup configurator" \
         --title " Tools & Extras " \
@@ -383,6 +385,7 @@ while true; do
         "TYPST"        "  +- Typst document compiler"        "$_ty" \
         "CROSS"        "  +- Cross (Rust + Docker/Podman)"   "$_cx" \
         "NODEJS"       "Node.js LTS (via nvm)"               "$_nj" \
+        "TECTONIC"     "Tectonic LaTeX engine"               "$_tc" \
         2>"$TMP"
 
     # Cancelled -> keep current state and move on
@@ -400,6 +403,7 @@ while true; do
     INSTALL_TYPST=false;        selected TYPST        "$TOOLS" && INSTALL_TYPST=true
     INSTALL_CROSS=false;        selected CROSS        "$TOOLS" && INSTALL_CROSS=true
     INSTALL_NODEJS=false;       selected NODEJS       "$TOOLS" && INSTALL_NODEJS=true
+    INSTALL_TECTONIC=false;     selected TECTONIC     "$TOOLS" && INSTALL_TECTONIC=true
 
     # Rust sub-items automatically pull in the Rust toolchain.
     if { $INSTALL_RUST_WASM || $INSTALL_RUST_NIGHTLY || $INSTALL_TYPST; } && ! $INSTALL_RUST; then
@@ -447,6 +451,7 @@ Rust            : $(yn $INSTALL_RUST)
   Cross         : $(yn $INSTALL_CROSS)
   Typst         : $(yn $INSTALL_TYPST)
 Node.js         : $(yn $INSTALL_NODEJS)
+Tectonic        : $(yn $INSTALL_TECTONIC)
 -----------------------------------------
 Output file     : $CONFIG_FILE
 SUMMARY
@@ -494,11 +499,12 @@ cat > "$CONFIG_FILE" <<CONF
 #   bash -i -c "\$(curl -fsSL https://raw.githubusercontent.com/sunipkm/ubuntu-setup/master/setup.sh)"
 #
 # -- Back up this machine (after install) ----------------------------------------
-#   setup-snapshot [OUTPUT_SCRIPT]
-#   Captures GPG/SSH keys, settings, dotfiles and VS Code extensions into one
-#   restore script (default: ~/ubuntu-setup-snapshot-<date>.sh). Run that script
-#   on a fresh machine to restore. setup-snapshot is installed to ~/.local/bin
-#   by install.sh; from a clone of the repo use:  bash snapshot.sh [OUTPUT_SCRIPT]
+#   setup-backup
+#   Writes an encrypted bundle of keys, settings, dotfiles, credentials,
+#   browser profiles and the VS Code extension list, with restore.sh beside it.
+#   On a new machine run:  bash <backup folder>/restore.sh
+#   install.sh links setup-backup and setup-restore into ~/.local/bin; from a
+#   clone of the repository use:  python3 backup.py
 #
 # NOTE: GPG import, SSH key copy, and SSH keygen were completed by
 # configure.sh.  install.sh reads this file but does NOT redo those steps.
@@ -528,6 +534,7 @@ INSTALL_RUST_NIGHTLY=$INSTALL_RUST_NIGHTLY
 INSTALL_CROSS=$INSTALL_CROSS
 INSTALL_TYPST=$INSTALL_TYPST
 INSTALL_NODEJS=$INSTALL_NODEJS
+INSTALL_TECTONIC=$INSTALL_TECTONIC
 CONF
 
 chmod 600 "$CONFIG_FILE"   # paths/key locations are semi-sensitive

@@ -96,6 +96,7 @@ INSTALL_RUST_NIGHTLY="${INSTALL_RUST_NIGHTLY:-false}"
 INSTALL_CROSS="${INSTALL_CROSS:-false}"
 INSTALL_TYPST="${INSTALL_TYPST:-false}"
 INSTALL_NODEJS="${INSTALL_NODEJS:-false}"
+INSTALL_TECTONIC="${INSTALL_TECTONIC:-true}"
 
 # ── Temp workspace ─────────────────────────────────────────────────────────────
 WORK_DIR=$(mktemp -d)
@@ -194,7 +195,7 @@ fi
 
 # ── Git configuration ──────────────────────────────────────────────────────────
 # configure.sh sets these on the source machine; on a fresh install from a
-# snapshot the git config is empty, so we re-apply from the config file.
+# restore the git config is empty, so we re-apply from the config file.
 ohai "Configuring git"
 [[ -n "$GIT_NAME"  ]] && git config --global user.name  "$GIT_NAME"
 [[ -n "$GIT_EMAIL" ]] && git config --global user.email "$GIT_EMAIL"
@@ -564,6 +565,25 @@ if [[ "$INSTALL_TYPST" == true ]]; then
     fi
 fi
 
+# ── Tectonic (LaTeX engine; default LaTeX Workshop recipe) ─────────────────────
+if [[ "$INSTALL_TECTONIC" == true ]] && ! command -v tectonic &>/dev/null; then
+    ohai "Installing Tectonic"
+    # Packaged on Homebrew, Arch and Fedora; Debian/Ubuntu have no package.
+    if MACOS || ARCHLINUX || FEDORA; then
+        $INSTALL tectonic || warn "Package install failed; trying the official binary."
+    fi
+    if ! command -v tectonic &>/dev/null; then
+        # Official installer: drops a prebuilt binary into the current directory.
+        mkdir -p "$HOME/.local/bin"
+        if (cd "$HOME/.local/bin" && \
+                curl --proto '=https' --tlsv1.2 -fsSL https://drop-sh.fullyjustified.net | sh); then
+            info "Tectonic installed to ~/.local/bin/tectonic"
+        else
+            warn "Tectonic install failed; LaTeX Workshop's tectonic recipe will not work."
+        fi
+    fi
+fi
+
 # ── oh-my-zsh + plugins ────────────────────────────────────────────────────────
 ohai "Installing oh-my-zsh and plugins"
 if [[ ! -d "$HOME/.oh-my-zsh" ]]; then
@@ -640,15 +660,25 @@ else
     warn "Could not determine ubuntu-setup release version; skipping dotfiles."
 fi
 
-# ── Install setup-snapshot ─────────────────────────────────────────────────────
-ohai "Installing setup-snapshot"
-SNAPSHOT_URL="https://raw.githubusercontent.com/sunipkm/ubuntu-setup/master/snapshot.sh"
-mkdir -p "$HOME/.local/bin"
-if curl -fsSL "$SNAPSHOT_URL" -o "$HOME/.local/bin/setup-snapshot"; then
-    chmod 755 "$HOME/.local/bin/setup-snapshot"
-    info "setup-snapshot installed to ~/.local/bin/setup-snapshot"
+# ── Install setup-backup and setup-restore ─────────────────────────────────────
+# backup.py reads the repository's dotfiles/ tree and requirements.txt, so the
+# commands link into a checkout rather than into single downloaded files.
+ohai "Installing setup-backup and setup-restore"
+UBUNTU_SETUP_HOME="$HOME/.local/share/ubuntu-setup"
+if [[ -d "$UBUNTU_SETUP_HOME/.git" ]]; then
+    git -C "$UBUNTU_SETUP_HOME" pull --ff-only --quiet || warn "Could not update $UBUNTU_SETUP_HOME."
 else
-    warn "Could not download snapshot.sh; setup-snapshot will not be available."
+    git clone --depth 1 --quiet https://github.com/sunipkm/ubuntu-setup.git "$UBUNTU_SETUP_HOME" \
+        || warn "Could not clone ubuntu-setup into $UBUNTU_SETUP_HOME."
+fi
+if [[ -f "$UBUNTU_SETUP_HOME/backup.py" && -f "$UBUNTU_SETUP_HOME/restore.sh" ]]; then
+    mkdir -p "$HOME/.local/bin"
+    ln -sf "$UBUNTU_SETUP_HOME/backup.py"  "$HOME/.local/bin/setup-backup"
+    ln -sf "$UBUNTU_SETUP_HOME/restore.sh" "$HOME/.local/bin/setup-restore"
+    rm -f "$HOME/.local/bin/setup-snapshot"   # Replaced by setup-backup
+    info "setup-backup and setup-restore installed to ~/.local/bin"
+else
+    warn "setup-backup and setup-restore are not available."
 fi
 
 # ── Platform-specific .zshrc patches ──────────────────────────────────────────
@@ -859,7 +889,7 @@ unset _vsc
 
 ohai "Installing Python packages"
 $PIP_INSTALL numpy matplotlib xarray dask netcdf4 astropy scipy \
-             scikit-image natsort fortls ipykernel jupyter ruff pyright
+             scikit-image natsort fortls ipykernel jupyter ruff ty
 $PIP_INSTALL "skmpython@git+https://github.com/sunipkm/skmpython"
 
 # -- VS Code -------------------------------------------------------------------
@@ -893,13 +923,19 @@ if [[ "$INSTALL_VSCODE" == true ]]; then
                 "$HOME/.local/bin/code"
         fi
     fi
-    if [[ "${SNAPSHOT_RESTORED:-false}" == true ]]; then
-        info "Skipping extension install — already restored from snapshot."
+    # restore.sh saves the backed-up extension list here when VS Code was not
+    # yet installed; it installs the list itself when VS Code was present.
+    _RESTORED_EXT="$HOME/.local/share/ubuntu-setup/restored-extensions.txt"
+    if [[ "${UBUNTU_SETUP_RESTORED:-false}" == true && ! -f "$_RESTORED_EXT" ]]; then
+        info "Skipping extension install — already restored by restore.sh."
     else
         ohai "Installing VS Code extensions..."
-        # Prefer the extension list next to this script (local clone), so
-        # unpushed edits apply; otherwise fetch it from the repository.
-        if [[ -f "$SCRIPT_DIR/extensions.txt" ]]; then
+        # Prefer the restored list, then the list next to this script (local
+        # clone, so unpushed edits apply), then the list in the repository.
+        if [[ -f "$_RESTORED_EXT" ]]; then
+            _EXT_LIST=$(grep -v '^\s*$' "$_RESTORED_EXT")
+            rm -f "$_RESTORED_EXT"
+        elif [[ -f "$SCRIPT_DIR/extensions.txt" ]]; then
             _EXT_LIST=$(grep -v '^\s*$' "$SCRIPT_DIR/extensions.txt")
         else
             _EXT_LIST=$(curl -fsSL "$EXTENSIONS_URL" | grep -v '^\s*$')
@@ -969,6 +1005,37 @@ elif ARCHLINUX; then
 elif FEDORA; then
     warn "Microsoft core fonts not available by default on Fedora; skipping."
 fi
+
+# ── Ubuntu Dock defaults (Ubuntu desktop only) ─────────────────────────────────
+# System-wide dconf defaults: they apply to every user, including users created
+# later, need no running desktop session, and remain overridable per user.
+# Ubuntu ships no /etc/dconf/profile/user, so users read only their own
+# database until the profile below adds the "local" system database.
+# Monitor-specific keys (preferred-monitor*) are deliberately not set.
+_OS_ID=$( . /etc/os-release 2>/dev/null; echo "${ID:-}" )
+if [[ "$_OS_ID" == ubuntu ]] && ! WSL && command -v gnome-shell &>/dev/null \
+        && command -v dconf &>/dev/null; then
+    ohai "Setting Ubuntu Dock defaults"
+    execute_sudo mkdir -p /etc/dconf/profile /etc/dconf/db/local.d
+    if [[ ! -f /etc/dconf/profile/user ]]; then
+        printf 'user-db:user\nsystem-db:local\n' | execute_sudo tee /etc/dconf/profile/user >/dev/null
+    elif ! grep -qx 'system-db:local' /etc/dconf/profile/user; then
+        echo 'system-db:local' | execute_sudo tee -a /etc/dconf/profile/user >/dev/null
+    fi
+    execute_sudo tee /etc/dconf/db/local.d/10-ubuntu-setup-dock >/dev/null <<'DOCK'
+# Ubuntu Dock (Dash to Dock) defaults, written by ubuntu-setup install.sh.
+[org/gnome/shell/extensions/dash-to-dock]
+dock-position='LEFT'
+dock-fixed=false
+extend-height=false
+height-fraction=0.9
+dash-max-icon-size=64
+background-opacity=0.8
+multi-monitor=true
+DOCK
+    execute_sudo dconf update && info "Dock defaults applied (log out and back in if the dock does not update)."
+fi
+unset _OS_ID
 
 # ── Cleanup ────────────────────────────────────────────────────────────────────
 ohai "Cleaning up"

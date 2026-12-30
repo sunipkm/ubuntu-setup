@@ -16,6 +16,23 @@
     "latex-workshop.latex.recipe.default": "lastUsed",
     "latex-workshop.latex.tools": [
         {
+            // Tectonic: self-contained engine, fetches packages on demand and
+            // runs bibtex/reruns itself. Keeps .log/.aux/.synctex.gz for
+            // LaTeX Workshop's error parsing, IntelliSense and SyncTeX.
+            "name": "tectonic",
+            "command": "tectonic",
+            "args": [
+                "-X",
+                "compile",
+                "--synctex",
+                "--keep-logs",
+                "--keep-intermediates",
+                "--outdir=%OUTDIR%",
+                "%DOC_EXT%"
+            ],
+            "env": {}
+        },
+        {
             "name": "latexmk",
             "command": "latexmk",
             "args": [
@@ -85,6 +102,12 @@
     ],
     "latex-workshop.latex.recipes":[
         {
+            "name": "tectonic 🦀",
+            "tools": [
+                "tectonic"
+            ]
+        },
+        {
             "name": "latexmk 🔃",
             "tools": [
                 "latexmk"
@@ -140,9 +163,13 @@
         "editor.formatOnSave": true,
         "editor.defaultFormatter": "charliermarsh.ruff",
         "editor.codeActionsOnSave": {
+            "source.fixAll.ruff": "explicit",
             "source.organizeImports.ruff": "explicit"
         }
     },
+    // ty (astral-sh.ty) is the Python language server and type checker;
+    // keep the Python extension's bundled Pylance switched off.
+    "python.languageServer": "None",
     "editor.inlineSuggest.enabled": true,
     "github.copilot.enable": {
         "*": true,
@@ -177,7 +204,6 @@
     "rust-analyzer.check.features": "all",
     "python.REPL.sendToNativeREPL": false,
     "workbench.colorTheme": "One Dark Pro Monokai Darker",
-    "python.analysis.typeCheckingMode": "standard",
     "editor.semanticTokenColorCustomizations": {
         "[One Dark Pro Monokai Darker]": {
             "enabled": true,
