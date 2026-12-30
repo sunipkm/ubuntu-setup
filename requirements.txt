@@ -1,2 +1,2 @@
-questionary>=2.0
+textual>=8.0
 PyYAML>=6.0

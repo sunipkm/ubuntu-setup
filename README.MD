@@ -35,12 +35,21 @@ python3 backup.py                  # From a clone of this repository
 python3 backup.py --projects ~/src # Offers another project folder instead of ~/Codes
 ```
 
-On first run, `backup.py` installs its dependencies from `requirements.txt` (questionary and PyYAML), with [uv](https://docs.astral.sh/uv/) when it is available and otherwise in a virtual environment in `.venv`.
-The script then requests the destination, the items to back up and a passphrase.
-The destination is a folder or a partition, which the script mounts with sudo when required.
-Nothing is written before the final confirmation.
+On first run, `backup.py` installs its dependencies from `requirements.txt` ([Textual](https://textual.textualize.io/) and PyYAML), with [uv](https://docs.astral.sh/uv/) when it is available and otherwise in a virtual environment in `.venv`.
+The script presents a text user interface in the following screens.
 
-The checklist offers the items in the table below that exist on the machine.
+| Screen     | Contents                                                                                             |
+| ---------- | ---------------------------------------------------------------------------------------------------- |
+| Main       | The items, the destination, the reinstall switch on Ubuntu, and the tree of the project folder       |
+| Reinstall  | The install disk and the identity of the new system, shown only when the reinstall switch is enabled |
+| Passphrase | The passphrase that encrypts the backup, entered twice                                               |
+| Review     | The summary of the choices, with the buttons **Back** and **Write the backup**                       |
+
+Ctrl+N opens the next screen, Escape returns to the previous one, and Ctrl+Q quits without writing.
+The destination is a folder or a partition, which the script mounts with sudo when required.
+The backup is written after the review screen closes, in the terminal, where gpg can request the passphrase of a GPG key.
+
+The item list offers the items in the table below that exist on the machine.
 
 | Item                     | Contents                                                                                                    |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------- |
@@ -91,14 +100,16 @@ In each Git repository, it copies the tracked files, the untracked files that `.
 Submodules and untracked nested repositories are handled the same way.
 In folders outside a repository, every file is copied.
 
-Before the checklist, `backup.py` prints the size of the folder as a tree, two levels deep by default (`--tree-depth N`).
-Each line states the total size, the size of the working files and the size of the `.git` folders, and marks repositories with `[git]`.
+The main screen shows the project folder as a tree, in which every folder is selected by default.
+Space selects or deselects the folder under the cursor with all the folders below it, and Enter expands a folder.
+Each line states the selection (`[x]` selected, `[-]` partly selected, `[ ]` not selected), the selected and the total size, and the sizes of the working files and of the `.git` folders.
+Repositories are marked with `[git]`, and the heading states the size of the selection.
 
 ```text
-~/Codes                          35.7G   files    25.4G   .git    10.3G
-├── c_cpp                        30.6G   files    23.6G   .git     7.0G
-│   ├── kicad-build              18.6G   files    18.6G   .git       0B
-│   ├── kicad  [git]              6.7G   files     1.0G   .git     5.7G
+[-] ~/Codes  13.3G of 35.7G  files 25.4G, .git 10.3G
+├── [-] c_cpp  8.2G of 30.6G  files 23.6G, .git 7.0G
+│   ├── [ ] kicad-build  18.6G  files 18.6G, .git 0B
+│   ├── [x] kicad [git]  6.7G  files 1.0G, .git 5.7G
 ...
 ```
 
@@ -153,12 +164,14 @@ mkdir ~/restored-home && gpg -d home-<user>-<date>.tar.zst.gpg | zstd -d | tar -
 
 ### Reinstalling Ubuntu
 
-On Ubuntu, `backup.py` offers to prepare an unattended reinstall of Ubuntu Desktop with Ubuntu's [autoinstall](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html) format.
-It then requests the following additional settings.
+On Ubuntu, the main screen offers a switch that prepares an unattended reinstall of Ubuntu Desktop with Ubuntu's [autoinstall](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html) format.
+The reinstall screen then requests the following additional settings.
 
 - The disk to install to.
-  The disk is erased, and the selection is confirmed by typing its serial number.
-- A partition on another disk as the destination.
+  The disk is erased, and the selection is confirmed by typing a six-digit code that the screen shows.
+  Each selection of a disk generates a new code.
+  The disk that holds the destination partition is not offered.
+- A partition on another disk as the destination, selected on the main screen.
   The partition requires at least 8 GiB and one of the file systems NTFS, ext4, exFAT, Btrfs, XFS or VFAT.
 - The hostname, user name, full name, password, locale, time zone and keyboard layout.
   The defaults are those of the current system.

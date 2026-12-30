@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Backup of the personalisation of a machine, with optional Ubuntu reinstall preparation.
 
-The script writes an encrypted bundle that restore.sh restores on a new machine.
+A text user interface selects the items, the folders of the project folder,
+the destination and, on Ubuntu, the reinstall settings. The script then writes an encrypted bundle that restore.sh restores on a new machine.
 The bundle holds the install settings, the GPG secret keys, the SSH files, the
 dotfiles of this repository, credentials, browser profiles, Claude Code data and
 the list of VS Code extensions.
@@ -30,6 +31,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -40,6 +42,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 REPO = Path(__file__).resolve().parent
 REQUIREMENTS = REPO / "requirements.txt"
@@ -48,7 +51,7 @@ RESTORE_SH = REPO / "restore.sh"
 
 def _bootstrap() -> None:
     """Re-run this script with its dependencies when they cannot be imported."""
-    if all(importlib.util.find_spec(m) for m in ("questionary", "yaml")):
+    if all(importlib.util.find_spec(m) for m in ("textual", "yaml")):
         return
     if os.environ.get("UBUNTU_SETUP_BOOTSTRAPPED"):
         sys.exit(f"The dependencies in {REQUIREMENTS} could not be loaded.")
@@ -91,9 +94,28 @@ def _bootstrap() -> None:
 
 _bootstrap()
 
-import questionary
 import yaml
-from questionary import Choice
+from rich.console import Console
+from rich.markup import escape
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
+from textual.screen import Screen
+from textual.widgets import (
+    Button,
+    Footer,
+    Header,
+    Input,
+    Label,
+    Select,
+    SelectionList,
+    Static,
+    Switch,
+    Tree,
+)
+from textual.widgets.tree import TreeNode
 
 MOUNT_POINT = Path("/mnt/ubuntu-setup-backup")
 BACKUP_FS = {"ntfs", "ext4", "exfat", "btrfs", "xfs", "vfat"}
@@ -169,58 +191,24 @@ APPS = {
 }
 
 
-class Cancelled(Exception):
-    """The user cancelled the backup."""
+# ── Output helpers ─────────────────────────────────────────────────────────────
+
+CONSOLE = Console(highlight=False)
 
 
-# ── Prompt helpers (questionary returns None on Ctrl+C) ───────────────────────
-
-
-def _ask(question):
-    answer = question.ask()
-    if answer is None:
-        raise Cancelled
-    return answer
-
-
-def text(msg: str, default: str = "", validate=None) -> str:
-    """Ask for a line of text."""
-    return _ask(questionary.text(msg, default=default, validate=validate))
-
-
-def secret(msg: str, validate=None) -> str:
-    """Ask for a hidden value."""
-    return _ask(questionary.password(msg, validate=validate))
-
-
-def select(msg: str, choices: list[Choice], default=None):
-    """Ask for one of several choices."""
-    return _ask(questionary.select(msg, choices=choices, default=default))
-
-
-def checkbox(msg: str, choices: list[Choice]) -> list:
-    """Ask for any number of choices."""
-    return _ask(questionary.checkbox(msg, choices=choices))
-
-
-def confirm(msg: str, default: bool = False) -> bool:
-    """Ask a yes/no question."""
-    return _ask(questionary.confirm(msg, default=default))
-
-
-def say(msg: str, style: str = "bold") -> None:
-    """Print a styled message."""
-    questionary.print(msg, style=style)
+def say(msg: str, style: str = "") -> None:
+    """Print a message, optionally styled."""
+    CONSOLE.print(msg, style=style or None, markup=False)
 
 
 def step(msg: str) -> None:
     """Print the heading of an action."""
-    say(f"\n== {msg}", "bold fg:blue")
+    say(f"\n== {msg}", "bold blue")
 
 
-def regex_validator(pattern: str, error: str) -> Callable[[str], bool | str]:
-    """Return a validator that accepts values matching a pattern."""
-    return lambda s: True if re.fullmatch(pattern, s) else error
+def ask_yes_no(msg: str) -> bool:
+    """Ask a yes/no question on the terminal; the default answer is no."""
+    return input(f"{msg} [y/N] ").strip().lower() in ("y", "yes")
 
 
 # ── System helpers ─────────────────────────────────────────────────────────────
@@ -410,7 +398,7 @@ def repo_config_entries() -> list[str]:
     return sorted(p.name for p in base.iterdir() if p.name not in CONFIG_EXCLUDED)
 
 
-def available_items(reinstall: bool, projects: ProjectScan | None) -> list[Item]:
+def available_items() -> list[Item]:
     """The items that exist on this machine, in checklist order."""
     home = Path.home()
     items: list[Item] = []
@@ -462,22 +450,11 @@ def available_items(reinstall: bool, projects: ProjectScan | None) -> list[Item]
 
     if vscode_binary():
         items.append(Item("vscode", "List of VS Code extensions"))
-    if projects is not None and projects.entries:
-        items.append(
-            Item(
-                "projects",
-                f"Project folder ~/{projects.root.relative_to(home)}: "
-                f"{human(projects.work_size + projects.git_size)} "
-                f"({human(projects.work_size)} files not ignored by Git, "
-                f"{human(projects.git_size)} .git, {len(projects.repositories)} repositories)",
-                scan=projects,
-            )
-        )
     items.append(
         Item(
             "home",
             "Archive of the home folder, large and slow to create",
-            checked=reinstall,
+            checked=False,
         )
     )
     return items
@@ -598,62 +575,22 @@ def scan_projects(root: Path) -> ProjectScan:
     return scan
 
 
-def project_tree(scan: ProjectScan, depth: int) -> str:
-    """Return a tree of the scan's sizes, down to a depth below its root."""
-    totals: dict[tuple[str, ...], list[int]] = {}
-    for path, size, git in scan.entries:
-        parts = path.relative_to(scan.root).parts
-        # A .git folder is counted in the .git column of its repository, not
-        # shown as a node of its own.
-        if ".git" in parts:
-            parts = parts[: parts.index(".git") + 1]
-        for level in range(min(depth, len(parts) - 1) + 1):
-            node = totals.setdefault(parts[:level], [0, 0])
-            node[1 if git else 0] += size
-    repos = {r.relative_to(scan.root).parts for r in scan.repositories}
-
-    def row(key: tuple[str, ...], prefix: str, name: str) -> str:
-        work, git = totals[key]
-        tag = "  [git]" if key in repos else ""
-        label = f"{prefix}{name}{tag}"
-        return (
-            f"{label:<56} {human(work + git):>8}   files {human(work):>8}"
-            f"   .git {human(git):>8}"
-        )
-
-    lines = [
-        row(
-            (),
-            "",
-            f"~/{scan.root.relative_to(Path.home())}"
-            if scan.root.is_relative_to(Path.home())
-            else str(scan.root),
-        )
-    ]
-
-    def children(key: tuple[str, ...], prefix: str) -> None:
-        kids = sorted(
-            (k for k in totals if len(k) == len(key) + 1 and k[:-1] == key),
-            key=lambda k: -sum(totals[k]),
-        )
-        for n, kid in enumerate(kids):
-            last = n == len(kids) - 1
-            lines.append(row(kid, prefix + ("└── " if last else "├── "), kid[-1]))
-            children(kid, prefix + ("    " if last else "│   "))
-
-    children((), "")
-    return "\n".join(lines)
-
-
 # ── Disks and destination ──────────────────────────────────────────────────────
 
 
-def partition_choices(disks: list[dict], exclude_disk: str | None) -> list[Choice]:
-    """The partitions that can hold a backup, as choices."""
-    choices = []
+@dataclass
+class PartitionOption:
+    """A partition that can hold a backup."""
+
+    part: dict
+    disk: str  # The path of the disk that holds the partition
+    label: str
+
+
+def backup_partitions(disks: list[dict]) -> list[PartitionOption]:
+    """The partitions that can hold a backup."""
+    options = []
     for d in disks:
-        if d["path"] == exclude_disk:
-            continue
         for p in d.get("children") or []:
             if (
                 p.get("fstype") in BACKUP_FS
@@ -662,65 +599,23 @@ def partition_choices(disks: list[dict], exclude_disk: str | None) -> list[Choic
             ):
                 where = ("mounted at " + mounts(p)[0]) if mounts(p) else "not mounted"
                 label = f"'{p['label']}' " if p.get("label") else ""
-                choices.append(
-                    Choice(
-                        f"{p['path']:<16} {human(p['size']):>7} {p['fstype']:<5} {label}"
+                options.append(
+                    PartitionOption(
+                        p,
+                        d["path"],
+                        f"{p['path']}  {human(p['size'])}  {p['fstype']}  {label}"
                         f"on {(d.get('model') or '').strip()} ({where})",
-                        value=p,
                     )
                 )
-    return choices
+    return options
 
 
-def choose_target(disks: list[dict]) -> dict:
-    """Ask for the install disk and confirm it by its serial number."""
-    root_disk = next(
+def running_disk(disks: list[dict]) -> str | None:
+    """The disk that holds the root file system of the running system."""
+    return next(
         (d["path"] for d in disks for p in d.get("children") or [] if "/" in mounts(p)),
         None,
     )
-    choices = [
-        Choice(
-            describe_disk(d)
-            + ("   (running system)" if d["path"] == root_disk else ""),
-            value=d,
-        )
-        for d in disks
-    ]
-    disk = select(
-        "Install disk (all data on it is erased):",
-        choices,
-        default=next(
-            (c for c, d in zip(choices, disks, strict=True) if d["path"] == root_disk),
-            None,
-        ),
-    )
-    if not disk.get("serial"):
-        say(
-            f"{disk['path']} reports no serial number, so autoinstall cannot select it reliably.",
-            "fg:red bold",
-        )
-        raise Cancelled
-    parts = disk.get("children") or []
-    say(f"\n  {describe_disk(disk)}\n{describe_parts(disk)}\n", "")
-    if any(p.get("fstype") in ("ntfs", "BitLocker") for p in parts):
-        say(
-            "  Warning: this disk contains NTFS or BitLocker partitions, "
-            "which may hold Windows or data.",
-            "fg:red bold",
-        )
-    if disk["path"] == root_disk:
-        say(
-            "  This disk holds the running system, as expected for a reinstall.",
-            "fg:yellow",
-        )
-    text(
-        f"All data on {disk['path']} will be erased. Enter its serial number "
-        f"({disk['serial']}) to confirm:",
-        validate=lambda s: (
-            True if s.strip() == disk["serial"] else "The serial number does not match"
-        ),
-    )
-    return disk
 
 
 @dataclass
@@ -736,31 +631,6 @@ class Destination:
             p = self.partition
             return f"{p['path']} ({p['fstype']}, {human(p['size'])}) /{name}"
         return str(self.folder)
-
-
-def choose_destination(
-    disks: list[dict], target: dict | None, name: str
-) -> Destination:
-    """Ask where the backup is written."""
-    parts = partition_choices(disks, target["path"] if target else None)
-    if target:
-        if not parts:
-            say(
-                "No other disk has a suitable backup partition. A backup partition requires "
-                f"at least 8 GiB and one of the file systems {', '.join(sorted(BACKUP_FS))}.",
-                "fg:red bold",
-            )
-            raise Cancelled
-        return Destination(
-            select("Backup partition (the installer reads the backup from it):", parts),
-            None,
-        )
-    folder_choice = Choice(f"A folder (default: ~/{name})", value="folder")
-    chosen = select("Destination of the backup:", [folder_choice, *parts])
-    if chosen == "folder":
-        folder = Path(text("Folder:", str(Path.home() / name))).expanduser()
-        return Destination(None, folder)
-    return Destination(chosen, None)
 
 
 # ── Configuration ──────────────────────────────────────────────────────────────
@@ -816,134 +686,654 @@ def current_defaults() -> dict[str, str]:
     }
 
 
-def ask_identity() -> Identity:
-    """Ask for the identity and locale of the reinstalled system."""
-    d = current_defaults()
-    hostname = text(
-        "Hostname:",
-        d["hostname"],
-        regex_validator(
-            r"[a-z0-9][a-z0-9-]{0,62}", "Use lowercase letters, digits and hyphens"
-        ),
-    )
-    username = text(
-        "User name:",
-        d["username"],
-        regex_validator(
-            r"[a-z_][a-z0-9_-]{0,31}",
-            "Use lowercase letters, digits, underscores and hyphens",
-        ),
-    )
-    realname = text("Full name:", d["realname"])
-    while True:
-        pw = secret(
-            f"Password for {username}:",
-            validate=lambda s: True if s else "A password is required",
+# ── Project selection ──────────────────────────────────────────────────────────
+
+
+class ProjectSelection:
+    """The folders of a project scan that the user selected.
+
+    Every folder is selected by default. Toggling a folder sets its state and
+    resets the states of the folders below it. A .git folder belongs to its
+    repository and is not a folder of its own.
+    """
+
+    def __init__(self, scan: ProjectScan) -> None:
+        self.scan = scan
+        self.overrides: dict[tuple[str, ...], bool] = {}
+        self.children: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+        self.own: dict[tuple[str, ...], list[int]] = {}  # Files directly in a folder
+        self.folder_of: list[tuple[str, ...]] = []  # The folder of each entry
+        self.repos = {r.relative_to(scan.root).parts for r in scan.repositories}
+        home = Path.home()
+        self.root_name = (
+            f"~/{scan.root.relative_to(home)}"
+            if scan.root.is_relative_to(home)
+            else str(scan.root)
         )
-        if secret("Confirm password:") == pw:
-            break
-        say("The passwords do not match.", "fg:red")
-    locale = text("Locale:", d["locale"])
-    timezone = text(
-        "Time zone:",
-        d["timezone"],
-        lambda s: (
-            True
-            if Path("/usr/share/zoneinfo", s).is_file()
-            else "Unknown time zone; timedatectl list-timezones lists the valid names"
-        ),
-    )
-    keyboard = text("Keyboard layout:", d["keyboard"])
-    return Identity(
-        hostname, username, realname, sha512_crypt(pw), locale, timezone, keyboard
-    )
+        for path, size, git in scan.entries:
+            parts = path.relative_to(scan.root).parts
+            folder = parts[: parts.index(".git")] if ".git" in parts else parts[:-1]
+            self.folder_of.append(folder)
+            self.own.setdefault(folder, [0, 0])[1 if git else 0] += size
+            for i in range(len(folder)):
+                self.children.setdefault(folder[:i], set()).add(folder[: i + 1])
+        self.totals = self._sum(lambda _: True)
+        self.selected = self._sum(self.is_selected)
 
+    def _sum(
+        self, include: Callable[[tuple[str, ...]], bool]
+    ) -> dict[tuple[str, ...], list[int]]:
+        sums: dict[tuple[str, ...], list[int]] = {}
+        for folder, (work, git) in self.own.items():
+            if not include(folder):
+                continue
+            for i in range(len(folder) + 1):
+                node = sums.setdefault(folder[:i], [0, 0])
+                node[0] += work
+                node[1] += git
+        return sums
 
-def ask_passphrase() -> str:
-    """Ask for the passphrase that encrypts the backup."""
-    say(
-        "The bundle and the home archive are encrypted with AES-256. "
-        "Restoring them requires this passphrase.",
-        "",
-    )
-    while True:
-        p1 = secret(
-            "Backup passphrase:",
-            validate=lambda s: True if s else "A passphrase is required",
+    def is_selected(self, folder: tuple[str, ...]) -> bool:
+        """Whether a folder is selected, from the nearest folder with a state."""
+        for i in range(len(folder), -1, -1):
+            state = self.overrides.get(folder[:i])
+            if state is not None:
+                return state
+        return True
+
+    def state(self, key: tuple[str, ...]) -> str:
+        """The selection state of a folder: "all", "some" or "none"."""
+        total = sum(self.totals.get(key, (0, 0)))
+        chosen = sum(self.selected.get(key, (0, 0)))
+        if total == 0:
+            return "all" if self.is_selected(key) else "none"
+        return "all" if chosen == total else "none" if chosen == 0 else "some"
+
+    def toggle(self, key: tuple[str, ...]) -> None:
+        """Select a folder that is not fully selected, and deselect it otherwise."""
+        new = self.state(key) != "all"
+        n = len(key)
+        self.overrides = {
+            k: v for k, v in self.overrides.items() if not (len(k) > n and k[:n] == key)
+        }
+        self.overrides[key] = new
+        self.selected = self._sum(self.is_selected)
+
+    def sorted_children(self, key: tuple[str, ...]) -> list[tuple[str, ...]]:
+        """The subfolders of a folder, largest first."""
+        return sorted(
+            self.children.get(key, ()), key=lambda k: -sum(self.totals.get(k, (0, 0)))
         )
-        if secret("Confirm passphrase:") == p1:
-            return p1
-        say("The passphrases do not match.", "fg:red")
 
+    def size(self, key: tuple[str, ...] = ()) -> tuple[int, int, int]:
+        """The selected size, the total size and the selected .git size of a folder."""
+        work, git = self.selected.get(key, (0, 0))
+        return work + git, sum(self.totals.get(key, (0, 0))), git
 
-def gather(args: argparse.Namespace) -> Plan:
-    """Ask for every choice of the backup."""
-    say(
-        "Backup of this machine. Nothing is written before the final confirmation. "
-        "Ctrl+C cancels.\n",
-        "bold fg:cyan",
-    )
-    disks = block_devices() if sys.platform.startswith("linux") else []
-    reinstall = False
-    if os_id() == "ubuntu":
-        reinstall = confirm(
-            "Also prepare an unattended reinstall of Ubuntu?", default=False
+    def label(self, key: tuple[str, ...]) -> Text:
+        """The label of a folder in the tree."""
+        state = self.state(key)
+        work, git = self.totals.get(key, (0, 0))
+        chosen, total, _ = self.size(key)
+        mark, style = {
+            "all": ("[x]", "bold green"),
+            "some": ("[-]", "yellow"),
+            "none": ("[ ]", "dim"),
+        }[state]
+        text = Text()
+        text.append(f"{mark} ", style=style)
+        text.append(
+            key[-1] if key else self.root_name, style="" if state != "none" else "dim"
         )
-    if args.firmware and not reinstall:
-        say("--firmware applies only to a reinstall; it is ignored.", "fg:yellow")
+        if key in self.repos:
+            text.append(" [git]", style="cyan")
+        size = human(total) if state != "some" else f"{human(chosen)} of {human(total)}"
+        text.append(f"  {size}", style="bold" if state != "none" else "dim")
+        text.append(f"  files {human(work)}, .git {human(git)}", style="dim")
+        return text
 
-    target = choose_target(disks) if reinstall else None
-    name = f"{socket.gethostname()}-backup"
-    destination = choose_destination(disks, target, name)
-    identity = ask_identity() if reinstall else None
-
-    projects = None
-    root = args.projects.expanduser().resolve()
-    if root.is_dir():
-        if not root.is_relative_to(Path.home()):
-            say(
-                f"{root} is outside the home folder; the project folder is skipped.",
-                "fg:yellow",
-            )
-        else:
-            print(f"Scanning {root} (files not ignored by Git)...", flush=True)
-            projects = scan_projects(root)
-            say("\n" + project_tree(projects, args.tree_depth) + "\n", "")
-    items = available_items(reinstall, projects)
-    chosen = checkbox(
-        "Items to back up:",
-        [Choice(i.label, value=i.key, checked=i.checked) for i in items],
-    )
-    selected = [i for i in items if i.key in chosen]
-    passphrase = ask_passphrase()
-    return Plan(
-        selected,
-        destination,
-        passphrase,
-        target,
-        identity,
-        args.firmware if reinstall else None,
-        name,
-    )
-
-
-def review(plan: Plan) -> bool:
-    """Show the choices and ask for the final confirmation."""
-    say("\nReview", "bold fg:cyan")
-    lines = [f"  Destination      : {plan.destination.describe(plan.name)}"]
-    if plan.target and plan.identity:
-        lines += [
-            f"  Install disk     : {describe_disk(plan.target)} (erased by the installer)",
-            (
-                f"  Hostname, user   : {plan.identity.hostname}, {plan.identity.username} "
-                f"({plan.identity.realname})"
-            ),
-            f"  Locale, time zone: {plan.identity.locale}, {plan.identity.timezone}",
-            f"  Keyboard layout  : {plan.identity.keyboard}",
+    def selected_scan(self) -> ProjectScan:
+        """The selected part of the scan."""
+        entries = [
+            e
+            for e, f in zip(self.scan.entries, self.folder_of, strict=True)
+            if self.is_selected(f)
         ]
-    lines.append(f"  Items            : {len(plan.items)} selected")
-    say("\n".join(lines), "")
-    return confirm("Write the backup?", default=False)
+        repos = [
+            r
+            for r in self.scan.repositories
+            if self.is_selected(r.relative_to(self.scan.root).parts)
+        ]
+        return ProjectScan(self.scan.root, entries, repos)
+
+
+# ── Text user interface ────────────────────────────────────────────────────────
+
+
+class CodesTree(Tree[tuple[str, ...]]):
+    """A tree of the project folder in which folders are selected for the backup."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("space", "toggle_selected", "Select folder"),
+    ]
+
+    class Changed(Message):
+        """The selection of folders changed."""
+
+    def __init__(self, selection: ProjectSelection, **kwargs) -> None:
+        super().__init__(selection.label(()), data=(), **kwargs)
+        self.selection = selection
+
+    def on_mount(self) -> None:
+        """Show the first level below the project folder."""
+        self._populate(self.root)
+        self.root.expand()
+
+    def _populate(self, node: TreeNode[tuple[str, ...]]) -> None:
+        key = node.data
+        if key is None or node.children:
+            return
+        for child in self.selection.sorted_children(key):
+            node.add(
+                self.selection.label(child),
+                data=child,
+                allow_expand=child in self.selection.children,
+            )
+
+    def on_tree_node_expanded(self, event: Tree.NodeExpanded) -> None:
+        """Add the subfolders of a folder when it is first expanded."""
+        self._populate(event.node)
+
+    def action_toggle_selected(self) -> None:
+        """Toggle the selection of the folder under the cursor."""
+        node = self.cursor_node
+        if node is None or node.data is None:
+            return
+        self.selection.toggle(node.data)
+        self._relabel(self.root)
+        self.post_message(self.Changed())
+
+    def _relabel(self, node: TreeNode[tuple[str, ...]]) -> None:
+        if node.data is not None:
+            node.set_label(self.selection.label(node.data))
+        for child in node.children:
+            self._relabel(child)
+
+
+class BackupScreen(Screen):
+    """A screen of the backup application."""
+
+    @property
+    def state(self) -> BackupApp:
+        """The application, which holds the choices."""
+        app = self.app
+        if not isinstance(app, BackupApp):
+            raise TypeError("BackupScreen requires BackupApp")
+        return app
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Map the Back and Next buttons to their actions."""
+        if event.button.id == "back":
+            self.app.pop_screen()
+        elif event.button.id == "next":
+            self.action_next()
+
+    def action_next(self) -> None:
+        """Open the next screen; each screen with a Next button overrides it."""
+
+
+class MainScreen(BackupScreen):
+    """Items, destination and project folders."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("ctrl+n", "next", "Next"),
+        Binding("ctrl+q", "app.quit", "Quit"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        """Lay out the items and destination beside the project tree."""
+        st = self.state
+        yield Header(show_clock=False)
+        with Horizontal():
+            with Vertical(id="left"):
+                yield Label("Items", classes="title")
+                yield SelectionList[str](
+                    *[(i.label, i.key, i.checked) for i in st.items], id="items"
+                )
+                yield Label("Destination", classes="title")
+                yield Select(
+                    [
+                        ("A folder", "folder"),
+                        *[(o.label, o.part["path"]) for o in st.partitions],
+                    ],
+                    value="folder",
+                    allow_blank=False,
+                    id="dest",
+                )
+                yield Input(str(st.default_folder), id="folder")
+                if st.ubuntu:
+                    with Horizontal(id="reinstall-row"):
+                        yield Switch(value=False, id="reinstall")
+                        yield Label("Prepare an unattended Ubuntu reinstall")
+                yield Button("Next", variant="primary", id="next")
+            with Vertical(id="right"):
+                yield Label("", id="codes-title", classes="title")
+                yield Static(
+                    "Space selects or deselects a folder. Enter expands it.",
+                    classes="hint",
+                )
+                if st.selection is not None:
+                    yield CodesTree(st.selection, id="codes")
+                else:
+                    yield Static("No project folder was found.")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        """Show the size of the selected project folders."""
+        self.update_codes_title()
+
+    def update_codes_title(self) -> None:
+        """Show the size of the selected project folders above the tree."""
+        sel = self.state.selection
+        if sel is None:
+            self.query_one("#codes-title", Label).update("Project folder")
+            return
+        chosen, total, git = sel.size()
+        self.query_one("#codes-title", Label).update(
+            f"Project folder {sel.root_name}: {human(chosen)} of {human(total)} selected "
+            f"(.git {human(git)})"
+        )
+
+    def on_codes_tree_changed(self, _: CodesTree.Changed) -> None:
+        """Update the size above the tree."""
+        self.update_codes_title()
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        """Show the folder field only for a folder destination."""
+        if event.select.id == "dest":
+            self.query_one("#folder", Input).display = event.value == "folder"
+
+    def on_switch_changed(self, event: Switch.Changed) -> None:
+        """Preselect the home folder archive for a reinstall."""
+        if event.switch.id == "reinstall" and event.value:
+            self.query_one("#items", SelectionList).select("home")
+
+    def action_next(self) -> None:
+        """Validate the choices and open the next screen."""
+        st = self.state
+        st.chosen = list(self.query_one("#items", SelectionList).selected)
+        value = self.query_one("#dest", Select).value
+        if value == "folder":
+            folder = self.query_one("#folder", Input).value.strip()
+            if not folder:
+                self.notify("A destination folder is required.", severity="error")
+                return
+            st.destination = Destination(None, Path(folder).expanduser())
+        else:
+            option = next(o for o in st.partitions if o.part["path"] == value)
+            st.destination = Destination(option.part, None)
+        switches = self.query("#reinstall")
+        st.reinstall = bool(switches) and self.query_one("#reinstall", Switch).value
+        if st.reinstall and st.destination.partition is None:
+            self.notify(
+                "A reinstall requires a partition on another disk as the destination.",
+                severity="error",
+            )
+            return
+        self.app.push_screen(ReinstallScreen() if st.reinstall else PassphraseScreen())
+
+
+IDENTITY_FIELDS = [
+    ("hostname", "Hostname", False),
+    ("username", "User name", False),
+    ("realname", "Full name", False),
+    ("password", "Password", True),
+    ("password2", "Confirm password", True),
+    ("locale", "Locale", False),
+    ("timezone", "Time zone", False),
+    ("keyboard", "Keyboard layout", False),
+]
+
+
+class ReinstallScreen(BackupScreen):
+    """Install disk and identity of the reinstalled system."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("ctrl+n", "next", "Next"),
+        Binding("escape", "app.pop_screen", "Back"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        """Lay out the disk selection and the identity fields."""
+        st = self.state
+        part = st.destination.partition if st.destination else None
+        dest_disk = next(
+            (o.disk for o in st.partitions if part and o.part is part), None
+        )
+        disks = [d for d in st.disks if d["path"] != dest_disk]
+        defaults = current_defaults()
+        yield Header(show_clock=False)
+        with VerticalScroll():
+            yield Label("Install disk (all data on it is erased)", classes="title")
+            yield Select(
+                [
+                    (
+                        describe_disk(d)
+                        + ("  (running system)" if d["path"] == st.root_disk else ""),
+                        d["path"],
+                    )
+                    for d in disks
+                ],
+                value=st.root_disk
+                if any(d["path"] == st.root_disk for d in disks)
+                else Select.NULL,
+                id="disk",
+            )
+            yield Static("", id="parts")
+            yield Label("", id="challenge-label")
+            yield Input(placeholder="Confirmation code", max_length=6, id="challenge")
+            yield Label("New system", classes="title")
+            for field_id, label, password in IDENTITY_FIELDS:
+                yield Label(label)
+                yield Input(defaults.get(field_id, ""), password=password, id=field_id)
+            with Horizontal(classes="buttons"):
+                yield Button("Back", id="back")
+                yield Button("Next", variant="primary", id="next")
+        yield Footer()
+
+    challenge = ""
+
+    def on_mount(self) -> None:
+        """Describe the preselected disk."""
+        self.describe_selected_disk()
+
+    def on_select_changed(self, _: Select.Changed) -> None:
+        """Describe the selected disk."""
+        self.describe_selected_disk()
+
+    def new_challenge(self, disk: dict | None) -> None:
+        """Generate a new confirmation code for the selected disk.
+
+        A new code for every selection ensures that the code typed confirms the
+        disk shown, not one selected earlier.
+        """
+        self.challenge = f"{secrets.randbelow(10**6):06d}"
+        self.query_one("#challenge", Input).value = ""
+        self.query_one("#challenge-label", Label).update(
+            f"Type [b]{self.challenge}[/] to confirm that {escape(disk['path'])} is erased"
+            if disk
+            else "Select an install disk"
+        )
+
+    def selected_disk(self) -> dict | None:
+        """The selected install disk."""
+        value = self.query_one("#disk", Select).value
+        return next((d for d in self.state.disks if d["path"] == value), None)
+
+    def describe_selected_disk(self) -> None:
+        """Show the partitions of the selected disk and the warnings for it."""
+        disk = self.selected_disk()
+        self.new_challenge(disk)
+        if disk is None:
+            self.query_one("#parts", Static).update("")
+            return
+        notes = [f"Serial number: [b]{escape(disk.get('serial') or 'none')}[/]"]
+        if any(
+            p.get("fstype") in ("ntfs", "BitLocker") for p in disk.get("children") or []
+        ):
+            notes.append(
+                "[b red]Warning:[/] this disk contains NTFS or BitLocker partitions, "
+                "which may hold Windows or data."
+            )
+        if disk["path"] == self.state.root_disk:
+            notes.append(
+                "[yellow]This disk holds the running system, as expected for a "
+                "reinstall.[/]"
+            )
+        if not disk.get("serial"):
+            notes.append(
+                "[b red]This disk reports no serial number, so autoinstall cannot "
+                "select it reliably.[/]"
+            )
+        self.query_one("#parts", Static).update(
+            escape(describe_parts(disk)) + "\n" + "\n".join(notes)
+        )
+
+    def action_next(self) -> None:
+        """Validate the fields and open the passphrase screen."""
+        disk = self.selected_disk()
+        values = {
+            f: self.query_one(f"#{f}", Input).value.strip()
+            for f, _, _ in IDENTITY_FIELDS
+        }
+        error = None
+        if disk is None:
+            error = "An install disk is required."
+        elif not disk.get("serial"):
+            error = "The install disk reports no serial number."
+        elif self.query_one("#challenge", Input).value.strip() != self.challenge:
+            error = f"The confirmation code for {disk['path']} does not match."
+        elif not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", values["hostname"]):
+            error = "The hostname permits lowercase letters, digits and hyphens."
+        elif not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", values["username"]):
+            error = "The user name permits lowercase letters, digits, underscores and hyphens."
+        elif not values["password"]:
+            error = "A password is required."
+        elif values["password"] != values["password2"]:
+            error = "The passwords do not match."
+        elif not Path("/usr/share/zoneinfo", values["timezone"]).is_file():
+            error = (
+                "Unknown time zone; timedatectl list-timezones lists the valid names."
+            )
+        if error or disk is None:
+            self.notify(error or "An install disk is required.", severity="error")
+            return
+        st = self.state
+        st.target = disk
+        st.identity = Identity(
+            values["hostname"],
+            values["username"],
+            values["realname"],
+            sha512_crypt(values["password"]),
+            values["locale"],
+            values["timezone"],
+            values["keyboard"],
+        )
+        self.app.push_screen(PassphraseScreen())
+
+
+class PassphraseScreen(BackupScreen):
+    """The passphrase that encrypts the backup."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("ctrl+n", "next", "Next"),
+        Binding("escape", "app.pop_screen", "Back"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        """Lay out the two passphrase fields."""
+        yield Header(show_clock=False)
+        with Vertical(id="narrow"):
+            yield Label("Backup passphrase", classes="title")
+            yield Static(
+                "The bundle and the archives are encrypted with AES-256. "
+                "Restoring them requires this passphrase."
+            )
+            yield Input(password=True, placeholder="Passphrase", id="pass1")
+            yield Input(password=True, placeholder="Confirm passphrase", id="pass2")
+            with Horizontal(classes="buttons"):
+                yield Button("Back", id="back")
+                yield Button("Next", variant="primary", id="next")
+        yield Footer()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Move from the first field to the second, then continue."""
+        if event.input.id == "pass1":
+            self.query_one("#pass2", Input).focus()
+        else:
+            self.action_next()
+
+    def action_next(self) -> None:
+        """Validate the passphrase and open the review screen."""
+        p1 = self.query_one("#pass1", Input).value
+        if not p1:
+            self.notify("A passphrase is required.", severity="error")
+            return
+        if p1 != self.query_one("#pass2", Input).value:
+            self.notify("The passphrases do not match.", severity="error")
+            return
+        self.state.passphrase = p1
+        self.app.push_screen(ReviewScreen())
+
+
+class ReviewScreen(BackupScreen):
+    """The summary of the choices and the final confirmation."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "app.pop_screen", "Back"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        """Lay out the summary and the buttons."""
+        plan = self.state.build_plan()
+        lines = [
+            f"[b]Destination[/]       {escape(plan.destination.describe(plan.name))}"
+        ]
+        if plan.target and plan.identity:
+            ident = plan.identity
+            lines += [
+                (
+                    f"[b]Install disk[/]      {escape(describe_disk(plan.target))} "
+                    "[red](erased by the installer)[/]"
+                ),
+                (
+                    f"[b]Hostname, user[/]    {escape(ident.hostname)}, "
+                    f"{escape(ident.username)} ({escape(ident.realname)})"
+                ),
+                f"[b]Locale, time zone[/] {escape(ident.locale)}, {escape(ident.timezone)}",
+                f"[b]Keyboard layout[/]   {escape(ident.keyboard)}",
+            ]
+        lines.append("")
+        lines.append("[b]Items[/]")
+        lines += [f"  {escape(i.label)}" for i in plan.items]
+        if not plan.items:
+            lines.append("  [red]None[/]")
+        lines.append("")
+        lines.append(
+            "The backup is written after this screen closes. Progress, and any "
+            "prompt for a GPG key passphrase, appear in the terminal."
+        )
+        yield Header(show_clock=False)
+        with VerticalScroll(id="narrow"):
+            yield Label("Review", classes="title")
+            yield Static("\n".join(lines))
+            with Horizontal(classes="buttons"):
+                yield Button("Back", id="back")
+                yield Button(
+                    "Write the backup",
+                    variant="success",
+                    id="write",
+                    disabled=not plan.items,
+                )
+        yield Footer()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Return the plan, or go back."""
+        if event.button.id == "write":
+            self.app.exit(self.state.build_plan())
+        else:
+            super().on_button_pressed(event)
+
+
+class BackupApp(App[Plan | None]):
+    """The interactive selection of what to back up and where."""
+
+    TITLE = "ubuntu-setup backup"
+    CSS = """
+    #left { width: 50%; padding: 0 1; }
+    #right { width: 50%; padding: 0 1; }
+    #narrow { padding: 0 2; }
+    .title { text-style: bold; color: $accent; margin-top: 1; }
+    .hint { color: $text-muted; }
+    #items { height: 1fr; }
+    #codes { height: 1fr; }
+    #reinstall-row { height: auto; margin-top: 1; }
+    #reinstall-row Label { padding: 1 1; }
+    #next, .buttons { margin-top: 1; }
+    .buttons { height: auto; }
+    .buttons Button { margin-right: 2; }
+    """
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        disks: list[dict],
+        items: list[Item],
+        selection: ProjectSelection | None,
+        ubuntu: bool,
+    ) -> None:
+        super().__init__()
+        self.args = args
+        self.disks = disks
+        self.items = items
+        self.selection = selection
+        self.ubuntu = ubuntu
+        self.partitions = backup_partitions(disks)
+        self.root_disk = running_disk(disks)
+        self.name_ = f"{socket.gethostname()}-backup"
+        self.default_folder = Path.home() / self.name_
+        self.chosen: list[str] = []
+        self.destination: Destination | None = None
+        self.reinstall = False
+        self.target: dict | None = None
+        self.identity: Identity | None = None
+        self.passphrase = ""
+
+    def on_mount(self) -> None:
+        """Open the main screen."""
+        self.push_screen(MainScreen())
+
+    def build_plan(self) -> Plan:
+        """The plan of the current choices."""
+        items = [i for i in self.items if i.key in self.chosen]
+        if self.selection is not None:
+            chosen, _, _ = self.selection.size()
+            if chosen:
+                items.append(
+                    Item(
+                        "projects",
+                        f"Project folder {self.selection.root_name} "
+                        f"({human(chosen)} selected)",
+                        scan=self.selection.selected_scan(),
+                    )
+                )
+        if self.destination is None:
+            raise ValueError("No destination was chosen")
+        return Plan(
+            items,
+            self.destination,
+            self.passphrase,
+            self.target if self.reinstall else None,
+            self.identity if self.reinstall else None,
+            self.args.firmware if self.reinstall else None,
+            self.name_,
+        )
+
+
+def run_tui(args: argparse.Namespace) -> Plan | None:
+    """Ask for every choice in the text user interface, and return the plan."""
+    disks = block_devices() if sys.platform.startswith("linux") else []
+    selection = None
+    root = args.projects.expanduser().resolve()
+    if root.is_dir() and root.is_relative_to(Path.home()):
+        print(f"Scanning {root} (files not ignored by Git)...", flush=True)
+        selection = ProjectSelection(scan_projects(root))
+    elif root.is_dir():
+        print(f"{root} is outside the home folder; the project folder is not offered.")
+    ubuntu = os_id() == "ubuntu"
+    if args.firmware and not ubuntu:
+        print("--firmware applies only to an Ubuntu reinstall; it is ignored.")
+    return BackupApp(args, disks, available_items(), selection, ubuntu).run()
 
 
 # ── autoinstall.yaml ───────────────────────────────────────────────────────────
@@ -1192,7 +1582,7 @@ def write_home_archive(plan: Plan, dest: Path) -> None:
     free = shutil.disk_usage(dest).free
     print(f"Home folder: {human(size)} before compression.")
     print(f"Free space at the destination: {human(free)}.")
-    if free < size and not confirm(
+    if free < size and not ask_yes_no(
         "The archive may not fit, although compression reduces its size. Continue?"
     ):
         return
@@ -1326,14 +1716,14 @@ def execute(plan: Plan) -> int:
         try:
             fn()
         except (subprocess.CalledProcessError, RuntimeError, OSError) as e:
-            say(f"Failed: {e}", "fg:red bold")
+            say(f"Failed: {e}", "bold red")
             failures.append(label)
 
     subprocess.run(["sync"], check=False)
     step("Done")
     subprocess.run(["ls", "-la", str(dest)], check=False)
     if failures:
-        say(f"\nFailed: {', '.join(failures)}", "fg:red bold")
+        say(f"\nFailed: {', '.join(failures)}", "bold red")
     unmount = (
         f" Then unmount the partition with: sudo umount {MOUNT_POINT}"
         if mounted_here
@@ -1381,14 +1771,7 @@ def main() -> int:
         type=Path,
         metavar="DIR",
         default=Path.home() / "Codes",
-        help="Project folder offered as an item (default: ~/Codes)",
-    )
-    ap.add_argument(
-        "--tree-depth",
-        type=int,
-        metavar="N",
-        default=2,
-        help="Depth of the size breakdown of the project folder (default: 2)",
+        help="Project folder shown as a tree on the main screen (default: ~/Codes)",
     )
     args = ap.parse_args()
     if args.firmware and not args.firmware.is_dir():
@@ -1403,12 +1786,12 @@ def main() -> int:
         if not shutil.which(tool):
             print(f"Required tool not found: {tool}", file=sys.stderr)
             return 1
-    try:
-        plan = gather(args)
-        if not review(plan):
-            raise Cancelled
-    except (Cancelled, KeyboardInterrupt):
-        print("\nCancelled. Nothing was written.")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("backup.py requires an interactive terminal.", file=sys.stderr)
+        return 1
+    plan = run_tui(args)
+    if plan is None:
+        print("Cancelled. Nothing was written.")
         return 1
     return execute(plan)
 
