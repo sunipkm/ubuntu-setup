@@ -25,6 +25,7 @@ The script runs as a regular user. It uses sudo only to mount a partition.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import getpass
 import importlib.util
 import json
@@ -35,6 +36,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -102,17 +104,18 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
-from textual.screen import Screen
+from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
     Footer,
     Header,
     Input,
     Label,
+    RadioButton,
+    RadioSet,
     Select,
     SelectionList,
     Static,
-    Switch,
     Tree,
 )
 from textual.widgets.tree import TreeNode
@@ -390,6 +393,36 @@ class Item:
     scan: ProjectScan | None = None  # For the project folder
 
 
+# Copies of the repository's VS Code settings that install.sh writes.
+REPO_SETTINGS_COPIES = {
+    ".config/Code - OSS/User/settings.json",
+    "Library/Application Support/Code/User/settings.json",
+}
+
+
+def repo_provided_files() -> set[str]:
+    """The paths under $HOME that the repository's dotfiles provide.
+
+    install.sh installs these from the latest release, so a restore saves the
+    backed-up copies for comparison instead of installing them: installed in
+    place, a copy newer than the release would block the repository's update,
+    because the release installer skips files that are newer at the destination.
+    """
+    trees = [REPO / "dotfiles"]
+    trees.append(
+        REPO / ("dotfiles_macos" if sys.platform == "darwin" else "dotfiles_debian")
+    )
+    provided = set(REPO_SETTINGS_COPIES)
+    for tree in trees:
+        if tree.is_dir():
+            provided |= {
+                str(f.relative_to(tree))
+                for f in tree.rglob("*")
+                if f.is_file() or f.is_symlink()
+            }
+    return provided
+
+
 def repo_config_entries() -> list[str]:
     """The entries of the repository's dotfiles/.config that are copied whole."""
     base = REPO / "dotfiles" / ".config"
@@ -409,7 +442,7 @@ def available_items() -> list[Item]:
             "setup",
             "Install settings (~/.setup.conf)"
             if setup_conf.is_file()
-            else "Install settings (reconstructed from the installed tools)",
+            else "Install settings (reconstructed)",
         )
     )
     if gpg_secret_fingerprints():
@@ -430,7 +463,13 @@ def available_items() -> list[Item]:
         f".config/{e}" for e in repo_config_entries() if (home / ".config" / e).exists()
     ]
     if dots:
-        items.append(Item("dotfiles", "Dotfiles of this repository", dots))
+        items.append(
+            Item(
+                "dotfiles",
+                "Dotfiles of this repository and local additions to them",
+                dots,
+            )
+        )
 
     for rel, label in CREDENTIALS:
         if (home / rel).exists() or (home / rel).is_symlink():
@@ -450,13 +489,6 @@ def available_items() -> list[Item]:
 
     if vscode_binary():
         items.append(Item("vscode", "List of VS Code extensions"))
-    items.append(
-        Item(
-            "home",
-            "Archive of the home folder, large and slow to create",
-            checked=False,
-        )
-    )
     return items
 
 
@@ -483,6 +515,54 @@ def stage_path(src: Path, dst: Path, excludes: set[str]) -> None:
 
 
 @dataclass
+class RepoStatus:
+    """The local work in a Git repository that its remote does not hold."""
+
+    changed: int = 0  # Modified, staged, deleted or renamed files
+    untracked: int = 0  # Untracked files that .gitignore does not exclude
+    unpushed: int = 0  # Commits of local branches that their upstreams lack
+    no_upstream: int = 0  # Local branches without an upstream
+    stashes: int = 0
+    submodule: bool = False
+
+    @property
+    def dirty(self) -> bool:
+        """Whether the working tree has changed or untracked files."""
+        return bool(self.changed or self.untracked)
+
+    @property
+    def recoverable(self) -> bool:
+        """Whether a clone of the remote restores everything in the repository."""
+        return not (self.dirty or self.unpushed or self.no_upstream or self.stashes)
+
+
+def repo_status(repo: Path) -> RepoStatus:
+    """Return the local work in a repository that its remote does not hold."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+        ).stdout
+
+    status = RepoStatus(submodule=(repo / ".git").is_file())
+    for entry in git("status", "--porcelain=v1", "-z").split("\0"):
+        if entry.startswith("??"):
+            status.untracked += 1
+        elif entry.strip():
+            status.changed += 1
+    for line in git(
+        "for-each-ref", "--format=%(upstream)%09%(upstream:track)", "refs/heads"
+    ).splitlines():
+        upstream, _, track = line.partition("\t")
+        if not upstream:
+            status.no_upstream += 1
+        elif m := re.search(r"ahead (\d+)", track):
+            status.unpushed += int(m.group(1))
+    status.stashes = len(git("stash", "list").splitlines())
+    return status
+
+
+@dataclass
 class ProjectScan:
     """The files of a project folder that a backup copies."""
 
@@ -490,6 +570,7 @@ class ProjectScan:
     # (path, size in bytes, whether the file belongs to a .git folder)
     entries: list[tuple[Path, int, bool]] = field(default_factory=list)
     repositories: list[Path] = field(default_factory=list)
+    status: dict[Path, RepoStatus] = field(default_factory=dict)
 
     @property
     def work_size(self) -> int:
@@ -502,13 +583,22 @@ class ProjectScan:
         return sum(s for _, s, git in self.entries if git)
 
 
+# Folders under the scan root that are never copied: caches and the trash.
+SCAN_EXCLUDED = (".cache", ".local/share/Trash", "snap/*/common/.cache")
+
+
+def _excluded(rel: str) -> bool:
+    return any(fnmatch.fnmatchcase(rel, pattern) for pattern in SCAN_EXCLUDED)
+
+
 def _is_repository(folder: Path) -> bool:
     return (folder / ".git").exists()
 
 
-def scan_projects(root: Path) -> ProjectScan:
+def scan_projects(root: Path, progress: bool = False) -> ProjectScan:
     """Return the files of a project folder that are not ignored by Git.
 
+    Caches and the trash (SCAN_EXCLUDED) are skipped.
     In a Git repository, the scan takes the tracked and untracked files that
     .gitignore does not exclude, the .git folder, and nested repositories
     (submodules and untracked repositories). Outside repositories, every file
@@ -518,11 +608,18 @@ def scan_projects(root: Path) -> ProjectScan:
 
     def add(path: Path, git: bool) -> None:
         try:
-            st = path.lstat()
+            st = os.lstat(path)  # One system call: regular files and symbolic links
         except OSError:
             return
-        if path.is_symlink() or path.is_file():
+        if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
             scan.entries.append((path, st.st_size, git))
+            if progress and len(scan.entries) % 20000 == 0:
+                print(
+                    f"\r  {len(scan.entries):,} files",
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     def add_tree(folder: Path, git: bool) -> None:
         for cur, dirs, files in os.walk(folder):
@@ -532,6 +629,7 @@ def scan_projects(root: Path) -> ProjectScan:
 
     def repository(repo: Path) -> None:
         scan.repositories.append(repo)
+        scan.status[repo] = repo_status(repo)
         listing = subprocess.run(
             [
                 "git",
@@ -564,6 +662,11 @@ def scan_projects(root: Path) -> ProjectScan:
     def plain(folder: Path) -> None:
         for cur, dirs, files in os.walk(folder):
             here = Path(cur)
+            dirs[:] = [
+                d
+                for d in dirs
+                if not _excluded((here / d).relative_to(root).as_posix())
+            ]
             if _is_repository(here):
                 repository(here)
                 dirs[:] = []
@@ -572,6 +675,8 @@ def scan_projects(root: Path) -> ProjectScan:
                 add(here / name, git=False)
 
     plain(root)
+    if progress:
+        print(f"\r  {len(scan.entries):,} files", file=sys.stderr)
     return scan
 
 
@@ -704,20 +809,43 @@ class ProjectSelection:
         self.own: dict[tuple[str, ...], list[int]] = {}  # Files directly in a folder
         self.folder_of: list[tuple[str, ...]] = []  # The folder of each entry
         self.repos = {r.relative_to(scan.root).parts for r in scan.repositories}
+        self.status = {
+            r.relative_to(scan.root).parts: st for r, st in scan.status.items()
+        }
+        # For each folder: the repositories at or below it, and those with local work.
+        self.repo_counts: dict[tuple[str, ...], list[int]] = {}
+        for key, st in self.status.items():
+            for i in range(len(key) + 1):
+                counts = self.repo_counts.setdefault(key[:i], [0, 0])
+                counts[0] += 1
+                counts[1] += 0 if st.recoverable else 1
         home = Path.home()
-        self.root_name = (
-            f"~/{scan.root.relative_to(home)}"
-            if scan.root.is_relative_to(home)
-            else str(scan.root)
-        )
+        if scan.root == home:
+            self.root_name = "~"
+        elif scan.root.is_relative_to(home):
+            self.root_name = f"~/{scan.root.relative_to(home)}"
+        else:
+            self.root_name = str(scan.root)
+        # String slicing instead of Path.relative_to: the home folder holds about
+        # a million files, and the hierarchy is built per folder, not per file.
+        prefix = len(str(scan.root).rstrip("/")) + 1
         for path, size, git in scan.entries:
-            parts = path.relative_to(scan.root).parts
+            parts = tuple(str(path)[prefix:].split("/"))
             folder = parts[: parts.index(".git")] if ".git" in parts else parts[:-1]
             self.folder_of.append(folder)
-            self.own.setdefault(folder, [0, 0])[1 if git else 0] += size
+            own = self.own.get(folder)
+            if own is None:
+                own = self.own[folder] = [0, 0]
+            own[1 if git else 0] += size
+        for folder in self.own:
             for i in range(len(folder)):
                 self.children.setdefault(folder[:i], set()).add(folder[: i + 1])
         self.totals = self._sum(lambda _: True)
+        # Hidden folders and ~/snap start unticked: the item list covers the
+        # credentials, browser profiles and Claude Code data in them.
+        for child in self.children.get((), ()):
+            if child[0].startswith(".") or child[0] == "snap":
+                self.overrides[child] = False
         self.selected = self._sum(self.is_selected)
 
     def _sum(
@@ -771,40 +899,76 @@ class ProjectSelection:
         return work + git, sum(self.totals.get(key, (0, 0))), git
 
     def label(self, key: tuple[str, ...]) -> Text:
-        """The label of a folder in the tree."""
+        """The label of a folder in the tree: selection, name, size and Git state."""
         state = self.state(key)
-        work, git = self.totals.get(key, (0, 0))
         chosen, total, _ = self.size(key)
         mark, style = {
             "all": ("[x]", "bold green"),
             "some": ("[-]", "yellow"),
             "none": ("[ ]", "dim"),
         }[state]
+        dim = state == "none"
         text = Text()
         text.append(f"{mark} ", style=style)
-        text.append(
-            key[-1] if key else self.root_name, style="" if state != "none" else "dim"
-        )
-        if key in self.repos:
-            text.append(" [git]", style="cyan")
+        text.append(key[-1] if key else self.root_name, style="dim" if dim else "bold")
         size = human(total) if state != "some" else f"{human(chosen)} of {human(total)}"
-        text.append(f"  {size}", style="bold" if state != "none" else "dim")
-        text.append(f"  files {human(work)}, .git {human(git)}", style="dim")
+        text.append(f"  {size}", style="dim")
+        repo = self.status.get(key)
+        if repo is not None:
+            text.append("  [submodule]" if repo.submodule else "  [git]", style="cyan")
+            notes = []
+            if repo.dirty:
+                notes.append(f"{repo.changed + repo.untracked} changed")
+            if repo.unpushed:
+                notes.append(f"{repo.unpushed} unpushed")
+            if repo.no_upstream:
+                notes.append("no upstream")
+            if repo.stashes:
+                notes.append(f"{repo.stashes} stashed")
+            if notes:
+                text.append(" " + ", ".join(notes), style="dim" if dim else "yellow")
+            else:
+                text.append(" clean, pushed", style="dim green")
+        elif key in self.repo_counts:
+            repos, unsafe = self.repo_counts[key]
+            if unsafe:
+                text.append(
+                    f"  {unsafe}/{repos} repos with local work",
+                    style="dim" if dim else "yellow",
+                )
+            else:
+                text.append(f"  {repos} repos, clean and pushed", style="dim green")
         return text
+
+    def untick_recoverable(self) -> int:
+        """Untick every repository that a clone of its remote restores; return the count."""
+        keys = [
+            k for k, st in self.status.items() if st.recoverable and self.is_selected(k)
+        ]
+        for key in keys:
+            self.overrides[key] = False
+        self.selected = self._sum(self.is_selected)
+        return len(keys)
 
     def selected_scan(self) -> ProjectScan:
         """The selected part of the scan."""
+        chosen = {f: self.is_selected(f) for f in self.own}
         entries = [
             e
             for e, f in zip(self.scan.entries, self.folder_of, strict=True)
-            if self.is_selected(f)
+            if chosen[f]
         ]
         repos = [
             r
             for r in self.scan.repositories
             if self.is_selected(r.relative_to(self.scan.root).parts)
         ]
-        return ProjectScan(self.scan.root, entries, repos)
+        return ProjectScan(
+            self.scan.root,
+            entries,
+            repos,
+            {r: self.scan.status[r] for r in repos if r in self.scan.status},
+        )
 
 
 # ── Text user interface ────────────────────────────────────────────────────────
@@ -814,7 +978,10 @@ class CodesTree(Tree[tuple[str, ...]]):
     """A tree of the project folder in which folders are selected for the backup."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("space", "toggle_selected", "Select folder"),
+        Binding("space", "toggle_selected", "Tick folder"),
+        Binding("right", "open_folder", "Open"),
+        Binding("left", "close_folder", "Close"),
+        Binding("u", "untick_clean", "Untick clean repos"),
     ]
 
     class Changed(Message):
@@ -823,6 +990,9 @@ class CodesTree(Tree[tuple[str, ...]]):
     def __init__(self, selection: ProjectSelection, **kwargs) -> None:
         super().__init__(selection.label(()), data=(), **kwargs)
         self.selection = selection
+        # A click on a label (or Enter) ticks the folder; a click on the arrow
+        # opens or closes it.
+        self.auto_expand = False
 
     def on_mount(self) -> None:
         """Show the first level below the project folder."""
@@ -844,10 +1014,44 @@ class CodesTree(Tree[tuple[str, ...]]):
         """Add the subfolders of a folder when it is first expanded."""
         self._populate(event.node)
 
+    def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
+        """Tick or untick a folder that was clicked, or chosen with Enter."""
+        self._toggle(event.node)
+
     def action_toggle_selected(self) -> None:
-        """Toggle the selection of the folder under the cursor."""
+        """Tick or untick the folder under the cursor."""
+        if self.cursor_node is not None:
+            self._toggle(self.cursor_node)
+
+    def action_untick_clean(self) -> None:
+        """Untick the repositories whose remote holds everything."""
+        count = self.selection.untick_recoverable()
+        self._relabel(self.root)
+        self.post_message(self.Changed())
+        self.notify(
+            f"{count} clean, pushed repositories were unticked."
+            if count
+            else "No ticked repository is clean and pushed."
+        )
+
+    def action_open_folder(self) -> None:
+        """Open the folder under the cursor."""
         node = self.cursor_node
-        if node is None or node.data is None:
+        if node is not None and node.allow_expand:
+            node.expand()
+
+    def action_close_folder(self) -> None:
+        """Close the folder under the cursor, or move to its parent."""
+        node = self.cursor_node
+        if node is None:
+            return
+        if node.is_expanded:
+            node.collapse()
+        elif node.parent is not None:
+            self.move_cursor(node.parent)
+
+    def _toggle(self, node: TreeNode[tuple[str, ...]]) -> None:
+        if node.data is None:
             return
         self.selection.toggle(node.data)
         self._relabel(self.root)
@@ -871,9 +1075,20 @@ class BackupScreen(Screen):
             raise TypeError("BackupScreen requires BackupApp")
         return app
 
+    STEP = ""  # The key of the screen in BackupApp.steps()
+
+    def on_screen_resume(self) -> None:
+        """Show the step of this screen in the header."""
+        steps = self.state.steps()
+        if self.STEP in steps:
+            n = list(steps).index(self.STEP) + 1
+            self.app.sub_title = f"Step {n} of {len(steps)}: {steps[self.STEP]}"
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Map the Back and Next buttons to their actions."""
-        if event.button.id == "back":
+        """Map the Quit, Back and Next buttons to their actions."""
+        if event.button.id == "quit":
+            self.state.action_request_quit()
+        elif event.button.id == "back":
             self.app.pop_screen()
         elif event.button.id == "next":
             self.action_next()
@@ -882,86 +1097,207 @@ class BackupScreen(Screen):
         """Open the next screen; each screen with a Next button overrides it."""
 
 
-class MainScreen(BackupScreen):
-    """Items, destination and project folders."""
+def nav_buttons(first: bool = False) -> Horizontal:
+    """The Quit, Back and Next buttons of a step; the first step has no Back."""
+    buttons = [Button("Quit", variant="error", id="quit")]
+    if not first:
+        buttons.append(Button("Back", id="back"))
+    buttons.append(Button("Next", variant="primary", id="next"))
+    return Horizontal(*buttons, classes="buttons")
+
+
+class StepScreen(BackupScreen):
+    """A step of the backup, with Next, Back and Quit."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+n", "next", "Next"),
-        Binding("ctrl+q", "app.quit", "Quit"),
+        Binding("escape", "back", "Back"),
     ]
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """Hide and disable Back on the first step."""
+        return not (action == "back" and self.is_first())
+
+    def action_back(self) -> None:
+        """Return to the previous step."""
+        self.app.pop_screen()
+
+    def is_first(self) -> bool:
+        """Whether this screen is the first step."""
+        return self.STEP == next(iter(self.state.steps()))
+
+
+class StartScreen(StepScreen):
+    """The purpose of the backup: a backup only, or also an Ubuntu reinstall."""
+
+    STEP = "start"
+
     def compose(self) -> ComposeResult:
-        """Lay out the items and destination beside the project tree."""
+        """Lay out the two purposes."""
+        yield Header(show_clock=False)
+        with Vertical(classes="page"):
+            yield Label("What do you want to do?", classes="title")
+            yield Static(
+                "Nothing is written until you confirm on the last screen. "
+                "Click an option, or use the arrow keys and Space.",
+                classes="hint",
+            )
+            with RadioSet(id="purpose"):
+                yield RadioButton(
+                    "Back up this machine", value=not self.state.reinstall
+                )
+                yield RadioButton(
+                    "Back up this machine and prepare an unattended Ubuntu reinstall",
+                    value=self.state.reinstall,
+                )
+            yield nav_buttons(first=self.is_first())
+        yield Footer()
+
+    def action_next(self) -> None:
+        """Record the purpose and open the item list."""
+        st = self.state
+        reinstall = self.query_one("#purpose", RadioSet).pressed_index == 1
+        st.reinstall = reinstall
+        st.go_next(self.STEP)
+
+
+class ItemsScreen(StepScreen):
+    """The items to back up."""
+
+    STEP = "items"
+
+    def compose(self) -> ComposeResult:
+        """Lay out the item list."""
+        st = self.state
+
+        def checked(item: Item) -> bool:
+            if st.chosen is not None:
+                return item.key in st.chosen
+            return item.checked
+
+        yield Header(show_clock=False)
+        with Vertical(classes="page"):
+            yield Label("Items to back up", classes="title")
+            yield Static(
+                "Click an item, or move with the arrow keys and press Space, to tick or "
+                "untick it. Everything is encrypted with one passphrase.",
+                classes="hint",
+            )
+            yield SelectionList[str](
+                *[(i.label, i.key, checked(i)) for i in st.items], id="items"
+            )
+            yield nav_buttons(first=self.is_first())
+        yield Footer()
+
+    def action_next(self) -> None:
+        """Record the ticked items and open the next step."""
+        self.state.chosen = list(self.query_one("#items", SelectionList).selected)
+        self.state.go_next(self.STEP)
+
+
+class ProjectsScreen(StepScreen):
+    """The folders of the project folder to back up."""
+
+    STEP = "projects"
+
+    def compose(self) -> ComposeResult:
+        """Lay out the folder tree."""
         st = self.state
         yield Header(show_clock=False)
-        with Horizontal():
-            with Vertical(id="left"):
-                yield Label("Items", classes="title")
-                yield SelectionList[str](
-                    *[(i.label, i.key, i.checked) for i in st.items], id="items"
-                )
-                yield Label("Destination", classes="title")
-                yield Select(
-                    [
-                        ("A folder", "folder"),
-                        *[(o.label, o.part["path"]) for o in st.partitions],
-                    ],
-                    value="folder",
-                    allow_blank=False,
-                    id="dest",
-                )
-                yield Input(str(st.default_folder), id="folder")
-                if st.ubuntu:
-                    with Horizontal(id="reinstall-row"):
-                        yield Switch(value=False, id="reinstall")
-                        yield Label("Prepare an unattended Ubuntu reinstall")
-                yield Button("Next", variant="primary", id="next")
-            with Vertical(id="right"):
-                yield Label("", id="codes-title", classes="title")
-                yield Static(
-                    "Space selects or deselects a folder. Enter expands it.",
-                    classes="hint",
-                )
-                if st.selection is not None:
-                    yield CodesTree(st.selection, id="codes")
-                else:
-                    yield Static("No project folder was found.")
+        with Vertical(classes="page"):
+            yield Label("", id="codes-title", classes="title")
+            yield Static(
+                "Click a folder, or press Space, to tick or untick it. Click the arrow, "
+                "or press the Right and Left keys, to open or close it. Press U to untick "
+                "every repository that is clean and pushed, since its remote holds it. "
+                "Hidden folders start unticked: the item list covers their credentials.",
+                classes="hint",
+            )
+            if st.selection is not None:
+                yield CodesTree(st.selection, id="codes")
+            yield nav_buttons(first=self.is_first())
         yield Footer()
 
     def on_mount(self) -> None:
-        """Show the size of the selected project folders."""
+        """Show the size of the selection."""
         self.update_codes_title()
 
     def update_codes_title(self) -> None:
         """Show the size of the selected project folders above the tree."""
         sel = self.state.selection
         if sel is None:
-            self.query_one("#codes-title", Label).update("Project folder")
             return
         chosen, total, git = sel.size()
         self.query_one("#codes-title", Label).update(
-            f"Project folder {sel.root_name}: {human(chosen)} of {human(total)} selected "
-            f"(.git {human(git)})"
+            f"Folders in {sel.root_name}: {human(chosen)} of {human(total)} "
+            f"selected (.git {human(git)})"
         )
 
     def on_codes_tree_changed(self, _: CodesTree.Changed) -> None:
         """Update the size above the tree."""
         self.update_codes_title()
 
-    def on_select_changed(self, event: Select.Changed) -> None:
-        """Show the folder field only for a folder destination."""
-        if event.select.id == "dest":
-            self.query_one("#folder", Input).display = event.value == "folder"
+    def action_next(self) -> None:
+        """Open the next step."""
+        self.state.go_next(self.STEP)
 
-    def on_switch_changed(self, event: Switch.Changed) -> None:
-        """Preselect the home folder archive for a reinstall."""
-        if event.switch.id == "reinstall" and event.value:
-            self.query_one("#items", SelectionList).select("home")
+
+class DestinationScreen(StepScreen):
+    """Where the backup is written."""
+
+    STEP = "destination"
+
+    def compose(self) -> ComposeResult:
+        """Lay out the destination choice."""
+        st = self.state
+        options = [(o.label, o.part["path"]) for o in st.partitions]
+        if not st.reinstall:
+            options.insert(0, ("A folder", "folder"))
+        current = "folder" if not st.reinstall else (options[0][1] if options else None)
+        if st.destination is not None:
+            if st.destination.partition is not None:
+                current = st.destination.partition["path"]
+            elif not st.reinstall:
+                current = "folder"
+        yield Header(show_clock=False)
+        with Vertical(classes="page"):
+            yield Label("Destination", classes="title")
+            yield Static(
+                "A reinstall requires a partition on a disk other than the install disk; "
+                "the installer reads the backup from it."
+                if st.reinstall
+                else "A folder, or a partition that the script mounts with sudo.",
+                classes="hint",
+            )
+            if options:
+                yield Select(options, value=current, allow_blank=False, id="dest")
+            else:
+                yield Static("[b red]No partition can hold the backup.[/]")
+            folder = st.destination.folder if st.destination else None
+            yield Input(str(folder or st.default_folder), id="folder")
+            yield nav_buttons(first=self.is_first())
+        yield Footer()
+
+    def on_mount(self) -> None:
+        """Show the folder field only for a folder destination."""
+        self.sync_folder_field()
+
+    def on_select_changed(self, _: Select.Changed) -> None:
+        """Show the folder field only for a folder destination."""
+        self.sync_folder_field()
+
+    def sync_folder_field(self) -> None:
+        """Show the folder field only when "A folder" is selected."""
+        selects = self.query("#dest")
+        value = self.query_one("#dest", Select).value if selects else None
+        self.query_one("#folder", Input).display = value == "folder"
 
     def action_next(self) -> None:
-        """Validate the choices and open the next screen."""
+        """Record the destination and open the next step."""
         st = self.state
-        st.chosen = list(self.query_one("#items", SelectionList).selected)
+        if not self.query("#dest"):
+            self.notify("No partition can hold the backup.", severity="error")
+            return
         value = self.query_one("#dest", Select).value
         if value == "folder":
             folder = self.query_one("#folder", Input).value.strip()
@@ -972,15 +1308,10 @@ class MainScreen(BackupScreen):
         else:
             option = next(o for o in st.partitions if o.part["path"] == value)
             st.destination = Destination(option.part, None)
-        switches = self.query("#reinstall")
-        st.reinstall = bool(switches) and self.query_one("#reinstall", Switch).value
-        if st.reinstall and st.destination.partition is None:
-            self.notify(
-                "A reinstall requires a partition on another disk as the destination.",
-                severity="error",
-            )
-            return
-        self.app.push_screen(ReinstallScreen() if st.reinstall else PassphraseScreen())
+        st.go_next(self.STEP)
+
+
+SCREENS: dict[str, Callable[[], Screen]] = {}  # Filled after the classes are defined
 
 
 IDENTITY_FIELDS = [
@@ -995,13 +1326,10 @@ IDENTITY_FIELDS = [
 ]
 
 
-class ReinstallScreen(BackupScreen):
+class ReinstallScreen(StepScreen):
     """Install disk and identity of the reinstalled system."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("ctrl+n", "next", "Next"),
-        Binding("escape", "app.pop_screen", "Back"),
-    ]
+    STEP = "reinstall"
 
     def compose(self) -> ComposeResult:
         """Lay out the disk selection and the identity fields."""
@@ -1037,6 +1365,7 @@ class ReinstallScreen(BackupScreen):
                 yield Label(label)
                 yield Input(defaults.get(field_id, ""), password=password, id=field_id)
             with Horizontal(classes="buttons"):
+                yield Button("Quit", variant="error", id="quit")
                 yield Button("Back", id="back")
                 yield Button("Next", variant="primary", id="next")
         yield Footer()
@@ -1139,16 +1468,13 @@ class ReinstallScreen(BackupScreen):
             values["timezone"],
             values["keyboard"],
         )
-        self.app.push_screen(PassphraseScreen())
+        st.go_next(self.STEP)
 
 
-class PassphraseScreen(BackupScreen):
+class PassphraseScreen(StepScreen):
     """The passphrase that encrypts the backup."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("ctrl+n", "next", "Next"),
-        Binding("escape", "app.pop_screen", "Back"),
-    ]
+    STEP = "passphrase"
 
     def compose(self) -> ComposeResult:
         """Lay out the two passphrase fields."""
@@ -1162,6 +1488,7 @@ class PassphraseScreen(BackupScreen):
             yield Input(password=True, placeholder="Passphrase", id="pass1")
             yield Input(password=True, placeholder="Confirm passphrase", id="pass2")
             with Horizontal(classes="buttons"):
+                yield Button("Quit", variant="error", id="quit")
                 yield Button("Back", id="back")
                 yield Button("Next", variant="primary", id="next")
         yield Footer()
@@ -1183,15 +1510,13 @@ class PassphraseScreen(BackupScreen):
             self.notify("The passphrases do not match.", severity="error")
             return
         self.state.passphrase = p1
-        self.app.push_screen(ReviewScreen())
+        self.state.go_next(self.STEP)
 
 
-class ReviewScreen(BackupScreen):
+class ReviewScreen(StepScreen):
     """The summary of the choices and the final confirmation."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("escape", "app.pop_screen", "Back"),
-    ]
+    STEP = "review"
 
     def compose(self) -> ComposeResult:
         """Lay out the summary and the buttons."""
@@ -1228,6 +1553,7 @@ class ReviewScreen(BackupScreen):
             yield Label("Review", classes="title")
             yield Static("\n".join(lines))
             with Horizontal(classes="buttons"):
+                yield Button("Quit", variant="error", id="quit")
                 yield Button("Back", id="back")
                 yield Button(
                     "Write the backup",
@@ -1245,22 +1571,70 @@ class ReviewScreen(BackupScreen):
             super().on_button_pressed(event)
 
 
+SCREENS.update(
+    start=StartScreen,
+    items=ItemsScreen,
+    projects=ProjectsScreen,
+    destination=DestinationScreen,
+    reinstall=ReinstallScreen,
+    passphrase=PassphraseScreen,
+    review=ReviewScreen,
+)
+
+
+class QuitScreen(ModalScreen[bool]):
+    """The dialog that confirms quitting without writing the backup."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel", "Continue"),
+    ]
+    DEFAULT_CSS = """
+    QuitScreen { align: center middle; }
+    #dialog { width: 64; height: auto; padding: 1 2; border: thick $error 60%;
+              background: $surface; }
+    #dialog .buttons { margin-top: 1; height: auto; }
+    #dialog Button { margin-right: 2; }
+    """
+
+    def compose(self) -> ComposeResult:
+        """Lay out the question and the two buttons."""
+        with Vertical(id="dialog"):
+            yield Label("[b]Quit without writing the backup?[/]")
+            yield Static("Nothing has been written yet.")
+            with Horizontal(classes="buttons"):
+                yield Button("Quit", variant="error", id="confirm-quit")
+                yield Button("Continue", variant="primary", id="continue")
+
+    def on_mount(self) -> None:
+        """Focus the safe choice."""
+        self.query_one("#continue", Button).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Quit, or return to the backup."""
+        self.dismiss(event.button.id == "confirm-quit")
+
+    def action_cancel(self) -> None:
+        """Return to the backup."""
+        self.dismiss(False)
+
+
 class BackupApp(App[Plan | None]):
     """The interactive selection of what to back up and where."""
 
     TITLE = "ubuntu-setup backup"
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("ctrl+q", "request_quit", "Quit", priority=True),
+        Binding("ctrl+c", "request_quit", "Quit", show=False, priority=True),
+    ]
     CSS = """
-    #left { width: 50%; padding: 0 1; }
-    #right { width: 50%; padding: 0 1; }
-    #narrow { padding: 0 2; }
+    .page { padding: 0 2; height: 1fr; }
     .title { text-style: bold; color: $accent; margin-top: 1; }
-    .hint { color: $text-muted; }
-    #items { height: 1fr; }
-    #codes { height: 1fr; }
-    #reinstall-row { height: auto; margin-top: 1; }
-    #reinstall-row Label { padding: 1 1; }
-    #next, .buttons { margin-top: 1; }
-    .buttons { height: auto; }
+    .hint { color: $text-muted; margin-bottom: 1; }
+    #items, #codes { height: 1fr; }
+    #purpose { margin-top: 1; }
+    #narrow { padding: 0 2; }
+    .buttons { margin-top: 1; height: auto; }
     .buttons Button { margin-right: 2; }
     """
 
@@ -1282,7 +1656,7 @@ class BackupApp(App[Plan | None]):
         self.root_disk = running_disk(disks)
         self.name_ = f"{socket.gethostname()}-backup"
         self.default_folder = Path.home() / self.name_
-        self.chosen: list[str] = []
+        self.chosen: list[str] | None = None  # None until the item step is left
         self.destination: Destination | None = None
         self.reinstall = False
         self.target: dict | None = None
@@ -1290,19 +1664,55 @@ class BackupApp(App[Plan | None]):
         self.passphrase = ""
 
     def on_mount(self) -> None:
-        """Open the main screen."""
-        self.push_screen(MainScreen())
+        """Open the first step."""
+        self.push_screen(SCREENS[next(iter(self.steps()))]())
+
+    def steps(self) -> dict[str, str]:
+        """The steps of the current choices, in order, with their titles."""
+        steps: dict[str, str] = {}
+        if self.ubuntu:
+            steps["start"] = "purpose"
+        steps["items"] = "items to back up"
+        if self.selection is not None:
+            steps["projects"] = "folders"
+        steps["destination"] = "destination"
+        if self.reinstall:
+            steps["reinstall"] = "install disk and new system"
+        steps["passphrase"] = "passphrase"
+        steps["review"] = "review"
+        return steps
+
+    def go_next(self, step: str) -> None:
+        """Open the step after the given one."""
+        keys = list(self.steps())
+        self.push_screen(SCREENS[keys[keys.index(step) + 1]]())
+
+    def action_request_quit(self) -> None:
+        """Ask whether to quit without writing, and quit on confirmation."""
+        if isinstance(self.screen, QuitScreen):
+            return
+
+        def done(quit_now: bool | None) -> None:
+            if quit_now:
+                self.exit(None)
+
+        self.push_screen(QuitScreen(), done)
 
     def build_plan(self) -> Plan:
         """The plan of the current choices."""
-        items = [i for i in self.items if i.key in self.chosen]
+        chosen = (
+            self.chosen
+            if self.chosen is not None
+            else [i.key for i in self.items if i.checked]
+        )
+        items = [i for i in self.items if i.key in chosen]
         if self.selection is not None:
             chosen, _, _ = self.selection.size()
             if chosen:
                 items.append(
                     Item(
                         "projects",
-                        f"Project folder {self.selection.root_name} "
+                        f"Folders in {self.selection.root_name} "
                         f"({human(chosen)} selected)",
                         scan=self.selection.selected_scan(),
                     )
@@ -1324,12 +1734,12 @@ def run_tui(args: argparse.Namespace) -> Plan | None:
     """Ask for every choice in the text user interface, and return the plan."""
     disks = block_devices() if sys.platform.startswith("linux") else []
     selection = None
-    root = args.projects.expanduser().resolve()
+    root = args.root.expanduser().resolve()
     if root.is_dir() and root.is_relative_to(Path.home()):
-        print(f"Scanning {root} (files not ignored by Git)...", flush=True)
-        selection = ProjectSelection(scan_projects(root))
+        print(f"Scanning {root} (files that Git does not ignore)...", flush=True)
+        selection = ProjectSelection(scan_projects(root, progress=True))
     elif root.is_dir():
-        print(f"{root} is outside the home folder; the project folder is not offered.")
+        print(f"{root} is outside the home folder; the folder tree is not offered.")
     ubuntu = os_id() == "ubuntu"
     if args.firmware and not ubuntu:
         print("--firmware applies only to an Ubuntu reinstall; it is ignored.")
@@ -1347,7 +1757,7 @@ mkdir -p /mnt/backup-src
 if mount -t {fstype} -o ro UUID={uuid} /mnt/backup-src 2>/dev/null; then
   if [ -d "$SRC" ]; then
     mkdir -p "$DST"
-    cp -v "$SRC"/*.bundle.gpg "$SRC"/*.codes.tar.zst.gpg "$SRC"/restore.sh "$DST"/ \
+    cp -v "$SRC"/*.bundle.gpg "$SRC"/*.files.tar.zst.gpg "$SRC"/restore.sh "$DST"/ \
       2>/dev/null || true
     # Additional firmware: added only where the installed system lacks the file.
     if [ -d "$SRC/firmware" ]; then
@@ -1557,7 +1967,7 @@ def stage_items(plan: Plan, stage: Path) -> None:
                 input(
                     f"{APPS[item.key][0]} is running. Close it completely, then press Enter... "
                 )
-        if item.key in ("setup", "gpg", "vscode", "home", "projects"):
+        if item.key in ("setup", "gpg", "vscode", "projects"):
             continue
         for rel in item.paths:
             stage_path(home / rel, files / rel, item.excludes)
@@ -1565,6 +1975,12 @@ def stage_items(plan: Plan, stage: Path) -> None:
             if item.private:
                 private.append(rel)
         print(f"  {item.label}")
+    for rel in sorted(repo_provided_files()):
+        staged = files / rel
+        if staged.is_file() or staged.is_symlink():
+            previous = stage / "previous-dotfiles" / rel
+            previous.parent.mkdir(parents=True, exist_ok=True)
+            staged.replace(previous)
     (stage / "home.list").write_text("".join(f"{r}\n" for r in restored))
     (stage / "private.list").write_text("".join(f"{r}\n" for r in private))
     (stage / "meta.txt").write_text(
@@ -1572,39 +1988,6 @@ def stage_items(plan: Plan, stage: Path) -> None:
         f"host={socket.gethostname()}\nuser={getpass.getuser()}\n"
         f"platform={sys.platform}\n"
     )
-
-
-def write_home_archive(plan: Plan, dest: Path) -> None:
-    """Write the encrypted archive of the home folder."""
-    home = Path.home()
-    print("Measuring the home folder...", flush=True)
-    size = int(run(["du", "-skx", str(home)]).split()[0]) * 1024
-    free = shutil.disk_usage(dest).free
-    print(f"Home folder: {human(size)} before compression.")
-    print(f"Free space at the destination: {human(free)}.")
-    if free < size and not ask_yes_no(
-        "The archive may not fit, although compression reduces its size. Continue?"
-    ):
-        return
-    out = dest / f"home-{home.name}-{plan.stamp}.tar.zst.gpg"
-    stages = [
-        [
-            "tar",
-            "--exclude=.cache",
-            "--exclude=snap/*/common/.cache",
-            "--exclude=.local/share/Trash",
-            "-C",
-            str(home.parent),
-            "-cpf",
-            "-",
-            home.name,
-        ],
-        ["zstd", "-T0", "-3", "-q"],
-    ]
-    if shutil.which("pv"):
-        stages.insert(1, ["pv", "-s", str(size)])
-    encrypt_pipeline(stages, out, plan.passphrase)
-    print(f"{out}  {human(out.stat().st_size)}")
 
 
 def write_projects_archive(plan: Plan, scan: ProjectScan, dest: Path) -> None:
@@ -1615,11 +1998,14 @@ def write_projects_archive(plan: Plan, scan: ProjectScan, dest: Path) -> None:
     resume their conversations.
     """
     home = Path.home()
-    out = dest / f"{socket.gethostname()}-{plan.stamp}.codes.tar.zst.gpg"
+    out = dest / f"{socket.gethostname()}-{plan.stamp}.files.tar.zst.gpg"
+    dest_real = dest.resolve()
     with tempfile.NamedTemporaryFile(
         "wb", prefix="ubuntu-setup-files-", delete=False
     ) as fh:
         for path, _, _ in scan.entries:
+            if path.resolve().is_relative_to(dest_real):
+                continue  # The backup destination itself, when it is inside the folders
             fh.write(os.fsencode(path.relative_to(home)) + b"\0")
         listing = fh.name
     try:
@@ -1700,12 +2086,10 @@ def execute(plan: Plan) -> int:
     if projects is not None:
         actions.append(
             (
-                "Project folder archive",
+                "Folder archive",
                 lambda: write_projects_archive(plan, projects, dest),
             )
         )
-    if plan.has("home"):
-        actions.append(("Home folder archive", lambda: write_home_archive(plan, dest)))
     if plan.target:
         actions.append(
             ("Additional firmware", lambda: copy_firmware(plan.firmware, dest))
@@ -1767,11 +2151,11 @@ def main() -> int:
         "and existing files are kept",
     )
     ap.add_argument(
-        "--projects",
+        "--root",
         type=Path,
         metavar="DIR",
-        default=Path.home() / "Codes",
-        help="Project folder shown as a tree on the main screen (default: ~/Codes)",
+        default=Path.home(),
+        help="Folder shown as a tree of folders to back up (default: the home folder)",
     )
     args = ap.parse_args()
     if args.firmware and not args.firmware.is_dir():

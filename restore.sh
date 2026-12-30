@@ -3,6 +3,7 @@
 #
 # Usage:
 #   bash restore.sh [--no-install] [BUNDLE]
+#   bash restore.sh --compare FOLDER
 #
 # BUNDLE defaults to the newest *.bundle.gpg in the folder of this script, and
 # otherwise in the current folder. The script requires bash; it installs GnuPG,
@@ -12,11 +13,17 @@
 #   1. Decrypt and extract the bundle into a private temporary folder.
 #   2. Import the GPG secret keys and owner trust; configure Git signing.
 #   3. Restore the files under $HOME; make private items accessible only to
-#      their owner.
+#      their owner. Files that the repository's dotfiles provide are saved in
+#      ~/.local/share/ubuntu-setup/previous-dotfiles/ for comparison instead,
+#      and install.sh installs the current versions.
 #   4. Present the install settings in a checklist and write ~/.setup.conf.
 #   5. Install the VS Code extensions, when VS Code is installed.
 #   6. Delete the decrypted files, then run setup.sh with the restored settings,
 #      without the configuration wizard (skipped with --no-install).
+#   7. Compare the previous copies of the repository's dotfiles with the
+#      installed versions, and write the result to COMPARISON.txt beside them.
+#
+# --compare FOLDER repeats step 7 for a folder of previous copies.
 
 set -uo pipefail
 
@@ -34,13 +41,18 @@ abort() { printf "%s\n" "$*" >&2; exit 1; }
 # ── Arguments ──────────────────────────────────────────────────────────────────
 NO_INSTALL=false
 BUNDLE=""
-for _arg in "$@"; do
+COMPARE_DIR=""
+while (( $# > 0 )); do
+    _arg="$1"
     case "$_arg" in
         --no-install) NO_INSTALL=true ;;
-        -h|--help)    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --compare)    COMPARE_DIR="${2:-}"; shift
+                      [[ -n "$COMPARE_DIR" ]] || abort "--compare requires a folder." ;;
+        -h|--help)    sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*)           abort "Unknown option: $_arg" ;;
         *)            BUNDLE="$_arg" ;;
     esac
+    shift
 done
 
 # The folder the script was started from (a symbolic link is not resolved, so
@@ -48,6 +60,212 @@ done
 # repository checkout that contains the script (resolved).
 INVOKED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+SELF="$INVOKED_DIR/$(basename "${BASH_SOURCE[0]}")"
+
+# compare_dotfiles FOLDER: compare the previous copies in FOLDER with the files
+# installed under $HOME, and write the result to FOLDER/COMPARISON.txt.
+# JSON (with comments), TOML and YAML files are compared by key and value, so
+# key order, indentation, commas and comments do not count as differences.
+# Other text files are compared line by line; binary files only for equality.
+compare_dotfiles() {
+    local dir="$1"
+    [[ -d "$dir" ]] || abort "Not a folder: $dir"
+    # The Python that install.sh manages has json5 and PyYAML; uv provides them
+    # on demand. A plain python3 falls back to a built-in comment remover.
+    local -a py
+    if command -v uv &>/dev/null; then
+        py=(uv run --quiet --no-project --with json5 --with pyyaml python)
+    elif [[ -x "$HOME/.uvpython3/bin/python" ]]; then
+        py=("$HOME/.uvpython3/bin/python")
+    elif [[ -x "$HOME/.miniconda3/bin/python" ]]; then
+        py=("$HOME/.miniconda3/bin/python")
+    elif command -v python3 &>/dev/null; then
+        py=(python3)
+    else
+        warn "Python is not installed; listing the files that differ instead."
+        (cd "$dir" && find . -type f ! -name COMPARISON.txt -print0 \
+            | while IFS= read -r -d '' f; do cmp -s "$f" "$HOME/$f" || echo "differs: ${f#./}"; done)
+        return 0
+    fi
+    "${py[@]}" - "$dir" "$HOME" <<'PY'
+import difflib
+import json
+import sys
+from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:  # Python older than 3.11
+    tomllib = None
+try:
+    import yaml
+except ImportError:
+    yaml = None
+try:
+    import json5  # Parses comments and trailing commas
+except ImportError:
+    json5 = None
+
+previous_root, home = Path(sys.argv[1]), Path(sys.argv[2])
+
+
+def strip_jsonc(text):
+    """Remove the comments and trailing commas of JSON with comments.
+
+    Used only when json5 is not installed.
+    """
+    out, i, n = [], 0, len(text)
+    while i < n:  # Comments, outside strings
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    text, out, i, n = "".join(out), [], 0, 0
+    n = len(text)
+    while i < n:  # Trailing commas, outside strings
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+            continue
+        if c == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def load(path):
+    """Return (format, data) for a structured file, or (None, reason)."""
+    suffix = path.suffix.lower()
+    text = path.read_text(encoding="utf-8")
+    # JSON, and JSON with comments and trailing commas (VS Code settings).
+    if suffix in (".json", ".jsonc", ".json5", ".code-workspace"):
+        try:
+            return "JSON", json.loads(text)
+        except ValueError:
+            if json5 is not None:
+                return "JSON with comments", json5.loads(text)
+            return "JSON with comments", json.loads(strip_jsonc(text))
+    if suffix == ".toml":
+        if tomllib is None:
+            return None, "TOML requires Python 3.11 or later"
+        return "TOML", tomllib.loads(text)
+    if suffix in (".yaml", ".yml"):
+        if yaml is None:
+            return None, "YAML requires PyYAML"
+        return "YAML", yaml.safe_load(text)
+    return None, None
+
+
+def flatten(value, path=()):
+    """Map each key path to its value; lists are compared whole."""
+    if isinstance(value, dict) and value:
+        flat = {}
+        for key, item in value.items():
+            flat.update(flatten(item, path + (str(key),)))
+        return flat
+    return {path: value}
+
+
+def show(value):
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    return text if len(text) <= 100 else text[:97] + "..."
+
+
+def name(path):
+    return " > ".join(path) if path else "(whole file)"
+
+
+def is_binary(path):
+    return b"\0" in path.read_bytes()[:8192]
+
+
+report, identical, differing = [], 0, 0
+for prev in sorted(p for p in previous_root.rglob("*") if p.is_file()):
+    rel = prev.relative_to(previous_root)
+    if str(rel) == "COMPARISON.txt":
+        continue
+    inst = home / rel
+    if not inst.is_file():
+        differing += 1
+        report.append(f"{rel}\n  Not installed: the repository no longer provides this file.\n")
+        continue
+    if prev.read_bytes() == inst.read_bytes():
+        identical += 1
+        continue
+    if is_binary(prev) or is_binary(inst):
+        differing += 1
+        report.append(f"{rel}\n  Binary file; the previous copy and the installed version differ.\n")
+        continue
+    lines = []
+    try:
+        fmt, a = load(prev)
+        if fmt is not None:
+            _, b = load(inst)
+            fa, fb = flatten(a), flatten(b)
+            for key in sorted(fa.keys() | fb.keys()):
+                if key not in fb:
+                    lines.append(f"  Only in the previous copy:  {name(key)} = {show(fa[key])}")
+                elif key not in fa:
+                    lines.append(f"  Only in the installed file: {name(key)} = {show(fb[key])}")
+                elif fa[key] != fb[key]:
+                    lines.append(f"  Changed: {name(key)}: {show(fa[key])} (previous) -> "
+                                 f"{show(fb[key])} (installed)")
+            if not lines:
+                identical += 1  # Only formatting, order or comments differ
+                continue
+            header = f"{rel}  ({fmt}; compared by key)"
+        else:
+            note = f"; {a}" if a else ""
+            raise ValueError(f"compared line by line{note}")
+    except (ValueError, UnicodeDecodeError) as exc:
+        reason = str(exc) if str(exc).startswith("compared") else f"not parsed ({exc}); compared line by line"
+        header = f"{rel}  ({reason})"
+        diff = difflib.unified_diff(
+            prev.read_text(errors="replace").splitlines(),
+            inst.read_text(errors="replace").splitlines(),
+            "previous", "installed", lineterm="",
+        )
+        lines = ["  " + d for d in diff]
+    differing += 1
+    report.append(header + "\n" + "\n".join(lines) + "\n")
+
+out = previous_root / "COMPARISON.txt"
+summary = (f"{identical} file(s) match the installed version (formatting, key order and "
+           f"comments ignored for JSON, TOML and YAML); {differing} differ.")
+out.write_text(summary + "\n\n" + "\n".join(report))
+print(summary)
+if differing:
+    print(f"Details: {out}")
+PY
+}
+
+if [[ -n "$COMPARE_DIR" ]]; then
+    compare_dotfiles "$COMPARE_DIR"
+    exit 0
+fi
 
 if [[ -z "$BUNDLE" ]]; then
     for _dir in "$INVOKED_DIR" "$PWD"; do
@@ -116,19 +334,19 @@ for _attempt in 1 2 3; do
 done
 $_ok || { unset _PASS; abort "The bundle could not be decrypted."; }
 
-# ── Project folder archive (same passphrase) ───────────────────────────────────
-CODES="${BUNDLE%.bundle.gpg}.codes.tar.zst.gpg"
+# ── Folder archive (same passphrase) ───────────────────────────────────
+CODES="${BUNDLE%.bundle.gpg}.files.tar.zst.gpg"
 if [[ -f "$CODES" ]]; then
-    ohai "Restoring the project folder from $(basename "$CODES")"
+    ohai "Restoring the folders from $(basename "$CODES")"
     command -v zstd &>/dev/null || abort "zstd is required to extract $CODES."
     # Existing files are kept: GNU tar needs --skip-old-files (its -k fails on
     # each existing file), BSD tar skips them with -k. Paths are relative to $HOME.
     if tar --version 2>/dev/null | grep -q 'GNU tar'; then _keep=--skip-old-files; else _keep=-k; fi
     if gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 \
             --decrypt "$CODES" 3<<<"$_PASS" | zstd -dq | tar -xp "$_keep" -C "$HOME"; then
-        info "Project folder restored."
+        info "Folders restored."
     else
-        warn "The project folder archive could not be extracted completely."
+        warn "The folder archive could not be extracted completely."
     fi
 fi
 unset _PASS
@@ -175,6 +393,18 @@ if [[ -d "$PAYLOAD/home" ]]; then
     if grep -qx '.local/share/keyrings' "$PAYLOAD/private.list"; then
         warn "The restored GNOME Keyring unlocks after the next login."
     fi
+fi
+
+# ── Previous copies of the repository's dotfiles ──────────────────────────────
+# install.sh installs the current versions from the repository. The copies
+# from the backup are kept for comparison only: installed in place, a copy
+# newer than the release would block the repository's update.
+PREVIOUS_DOTFILES=""
+if [[ -d "$PAYLOAD/previous-dotfiles" ]]; then
+    PREVIOUS_DOTFILES="$HOME/.local/share/ubuntu-setup/previous-dotfiles/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$PREVIOUS_DOTFILES"
+    rsync -a "$PAYLOAD/previous-dotfiles/" "$PREVIOUS_DOTFILES/"
+    info "The backed-up copies of the repository's dotfiles are saved in $PREVIOUS_DOTFILES."
 fi
 
 # ── Install settings ───────────────────────────────────────────────────────────
@@ -292,6 +522,10 @@ rm -rf "$PAYLOAD"   # The decrypted files are not kept during the installation.
 
 if $NO_INSTALL; then
     ohai "Restore complete. The installation was skipped (--no-install)."
+    if [[ -n "$PREVIOUS_DOTFILES" ]]; then
+        info "install.sh installs the repository's dotfiles. After it, compare them with:"
+        printf '  bash %q --compare %q\n' "$SELF" "$PREVIOUS_DOTFILES"
+    fi
     exit 0
 fi
 
@@ -306,3 +540,9 @@ fi
 
 ohai "Running setup.sh with the restored settings"
 UBUNTU_SETUP_RESTORED=true bash "$SETUP_SH"
+_status=$?
+if [[ -n "$PREVIOUS_DOTFILES" ]]; then
+    ohai "Comparing the previous dotfiles with the installed versions"
+    compare_dotfiles "$PREVIOUS_DOTFILES"
+fi
+exit "$_status"

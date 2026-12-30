@@ -32,36 +32,39 @@ bash -i -c "$(wget -qO- https://raw.githubusercontent.com/sunipkm/ubuntu-setup/m
 ```sh
 setup-backup                       # Installed by install.sh
 python3 backup.py                  # From a clone of this repository
-python3 backup.py --projects ~/src # Offers another project folder instead of ~/Codes
+python3 backup.py --root ~/src     # Shows ~/src instead of the home folder as the folder tree
 ```
 
 On first run, `backup.py` installs its dependencies from `requirements.txt` ([Textual](https://textual.textualize.io/) and PyYAML), with [uv](https://docs.astral.sh/uv/) when it is available and otherwise in a virtual environment in `.venv`.
-The script presents a text user interface in the following screens.
+The script presents a text user interface with one step per screen, in the following order.
 
-| Screen     | Contents                                                                                             |
-| ---------- | ---------------------------------------------------------------------------------------------------- |
-| Main       | The items, the destination, the reinstall switch on Ubuntu, and the tree of the project folder       |
-| Reinstall  | The install disk and the identity of the new system, shown only when the reinstall switch is enabled |
-| Passphrase | The passphrase that encrypts the backup, entered twice                                               |
-| Review     | The summary of the choices, with the buttons **Back** and **Write the backup**                       |
+| Step        | Contents                                                                                   |
+| ----------- | ------------------------------------------------------------------------------------------ |
+| Purpose     | A backup only, or a backup and an unattended Ubuntu reinstall; shown only on Ubuntu        |
+| Items       | The items to back up                                                                       |
+| Folders     | The tree of the home folder, in which folders are ticked for the backup                    |
+| Destination | A folder, or a partition that the script mounts with sudo; only partitions for a reinstall |
+| Reinstall   | The install disk and the identity of the new system; shown only for a reinstall            |
+| Passphrase  | The passphrase that encrypts the backup, entered twice                                     |
+| Review      | The summary of the choices, with the button **Write the backup**                           |
 
-Ctrl+N opens the next screen, Escape returns to the previous one, and Ctrl+Q quits without writing.
-The destination is a folder or a partition, which the script mounts with sudo when required.
-The backup is written after the review screen closes, in the terminal, where gpg can request the passphrase of a GPG key.
+The header states the current step, such as "Step 2 of 5: items to back up".
+Every step has the buttons **Quit**, **Back** and **Next**, and the mouse operates every control.
+The keyboard operates them as well: Tab moves between controls, Ctrl+N opens the next step, Escape returns to the previous step, and Ctrl+Q quits.
+Quitting asks for confirmation and writes nothing.
+The backup is written after the review step closes, in the terminal, where gpg can request the passphrase of a GPG key.
 
 The item list offers the items in the table below that exist on the machine.
 
-| Item                     | Contents                                                                                                    |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| Install settings         | `~/.setup.conf`, or settings reconstructed from the installed tools when the file is absent                 |
-| GPG secret keys          | The secret keys and the owner trust, exported with their passphrase protection intact                       |
-| SSH files                | `id_*`, `*.pub`, `config`, `authorized_keys` and `known_hosts` in `~/.ssh`                                  |
-| Dotfiles                 | `~/.zshrc`, `~/.tmux.conf`, `~/.p10k.zsh`, `~/.nanorc`, `~/.fzf_zsh`, and the entries of `dotfiles/.config` |
-| Credentials and settings | Each of the paths in the next table that exists                                                             |
-| Browser profiles         | The Firefox and Thunderbird profiles: cookies, saved logins, history and add-ons                            |
-| VS Code extensions       | The output of `code --list-extensions`                                                                      |
-| Project folder           | `~/Codes`, without the files that Git ignores                                                               |
-| Home folder archive      | An archive of `$HOME`, without caches and the trash                                                         |
+| Item                     | Contents                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Install settings         | `~/.setup.conf`, or settings reconstructed from the installed tools when the file is absent                                          |
+| GPG secret keys          | The secret keys and the owner trust, exported with their passphrase protection intact                                                |
+| SSH files                | `id_*`, `*.pub`, `config`, `authorized_keys` and `known_hosts` in `~/.ssh`                                                           |
+| Dotfiles                 | `~/.zshrc`, `~/.tmux.conf`, `~/.p10k.zsh`, `~/.nanorc`, `~/.fzf_zsh`, the entries of `dotfiles/.config`, and local additions to them |
+| Credentials and settings | Each of the paths in the next table that exists                                                                                      |
+| Browser profiles         | The Firefox and Thunderbird profiles: cookies, saved logins, history and add-ons                                                     |
+| VS Code extensions       | The output of `code --list-extensions`                                                                                               |
 
 The folders `Code` and `Code - OSS` of `dotfiles/.config` are not copied whole, because VS Code keeps gigabytes of caches in them.
 The VS Code settings, keybindings and snippets are copied as credential items instead.
@@ -93,25 +96,43 @@ The following paths are offered as credentials and settings.
 | `~/.config/Code/User/settings.json`, `keybindings.json`, `snippets/` | VS Code settings, keybindings and snippets         |
 | `~/.zsh_history`, `~/.bash_history`, `~/.python_history`             | Shell and Python REPL history                      |
 
-### Project Folder
+### Folders
 
-The project folder item copies `~/Codes` without the files that Git ignores.
-In each Git repository, it copies the tracked files, the untracked files that `.gitignore` does not exclude, and the `.git` folder, so that unpushed commits, branches and stashes are kept.
+The folder step shows the home folder as a tree, in which folders are ticked for the backup.
+The ticked folders are written to one archive, without the files that Git ignores.
+In each Git repository, the archive holds the tracked files, the untracked files that `.gitignore` does not exclude, and the `.git` folder, so that unpushed commits, branches and stashes are kept.
 Submodules and untracked nested repositories are handled the same way.
 In folders outside a repository, every file is copied.
+The archive never holds `~/.cache`, the trash, the caches of snaps, or the backup destination.
 
-The main screen shows the project folder as a tree, in which every folder is selected by default.
-Space selects or deselects the folder under the cursor with all the folders below it, and Enter expands a folder.
-Each line states the selection (`[x]` selected, `[-]` partly selected, `[ ]` not selected), the selected and the total size, and the sizes of the working files and of the `.git` folders.
-Repositories are marked with `[git]`, and the heading states the size of the selection.
+The visible folders, such as `Codes`, `Documents`, `Desktop` and `Downloads`, start ticked.
+Hidden folders and `~/snap` start unticked, because the item list covers the credentials, browser profiles and Claude Code data in them.
+
+The following controls operate the tree.
+
+| Action                            | Mouse                     | Keyboard       |
+| --------------------------------- | ------------------------- | -------------- |
+| Tick or untick a folder           | Click its name            | Space or Enter |
+| Open or close a folder            | Click its arrow           | Right or Left  |
+| Untick clean, pushed repositories | Click **u** in the footer | U              |
+
+Ticking a folder ticks every folder below it.
+Each line states the selection (`[x]` ticked, `[-]` partly ticked, `[ ]` not ticked), the name and the size.
+A repository is marked with `[git]`, or `[submodule]` for a submodule, followed by its state: the number of changed and untracked files, the number of unpushed commits, branches without an upstream, and stashes, or "clean, pushed".
+A folder that contains repositories states how many of them have local work.
+The heading states the size of the selection and the size of its `.git` folders.
+The following lines are an example.
 
 ```text
-[-] ~/Codes  13.3G of 35.7G  files 25.4G, .git 10.3G
-├── [-] c_cpp  8.2G of 30.6G  files 23.6G, .git 7.0G
-│   ├── [ ] kicad-build  18.6G  files 18.6G, .git 0B
-│   ├── [x] kicad [git]  6.7G  files 1.0G, .git 5.7G
+[-] ~  56.4G of 119.0G  9/61 repos with local work
+├── [x] Codes  35.7G  9/47 repos with local work
+│   ├── [x] ubuntu-setup  37.2M  [git] 3 changed, 1 unpushed
+│   ├── [ ] kicad  6.7G  [git] clean, pushed
 ...
+├── [ ] .local  35.4G  5 repos, clean and pushed
 ```
+
+The key U unticks every repository that is clean, has no unpushed commits or stashes, and tracks an upstream on every branch, because a clone of its remote restores it.
 
 > [!NOTE]
 > A build folder outside a repository is copied whole, because no `.gitignore` applies to it.
@@ -120,13 +141,12 @@ Repositories are marked with `[git]`, and the heading states the size of the sel
 
 A backup folder contains the following files.
 
-| File                              | Contents                                                    |
-| --------------------------------- | ----------------------------------------------------------- |
-| `<host>-<date>.bundle.gpg`        | Every item except the two archives, encrypted with AES-256  |
-| `<host>-<date>.codes.tar.zst.gpg` | The project folder, encrypted with the same passphrase      |
-| `home-<user>-<date>.tar.zst.gpg`  | The home folder archive, encrypted with the same passphrase |
-| `restore.sh`                      | A copy of the restore script                                |
-| `autoinstall.yaml`, `firmware/`   | The files of an Ubuntu reinstall, described below           |
+| File                              | Contents                                               |
+| --------------------------------- | ------------------------------------------------------ |
+| `<host>-<date>.bundle.gpg`        | Every item, encrypted with AES-256                     |
+| `<host>-<date>.files.tar.zst.gpg` | The ticked folders, encrypted with the same passphrase |
+| `restore.sh`                      | A copy of the restore script                           |
+| `autoinstall.yaml`, `firmware/`   | The files of an Ubuntu reinstall, described below      |
 
 ### Restoring a Backup
 
@@ -141,45 +161,64 @@ It performs the following steps.
 1. Installs GnuPG, tar, rsync, curl, Git, dialog and zstd where they are missing.
 2. Requests the passphrase and decrypts the bundle into a private temporary folder.
    It permits three attempts.
-3. Extracts the project folder archive into `$HOME`, without replacing existing files.
+3. Extracts the folder archive into `$HOME`, without replacing existing files.
 4. Imports the GPG secret keys and the owner trust, and configures Git to sign commits with the key.
-5. Restores the files under `$HOME`.
+5. Restores the files under `$HOME`, except the files that the repository's dotfiles provide.
    Credentials, keys, browser profiles and Claude Code data become accessible only to their owner (`chmod -R go-rwx`).
+   The backed-up copies of the files that the repository provides are saved in `~/.local/share/ubuntu-setup/previous-dotfiles/<date>/`.
 6. Presents the install settings in a checklist and writes `~/.setup.conf`.
 7. Installs the VS Code extensions when VS Code is installed.
    Otherwise, it saves the list, and `install.sh` installs the extensions after VS Code.
 8. Deletes the decrypted files.
 9. Runs `setup.sh` with the restored settings, which skips the configuration wizard.
+10. Compares the previous copies of the repository's dotfiles with the installed versions, as described below.
 
-The home folder archive is not restored automatically.
-The following command extracts it into a separate folder.
+> [!NOTE]
+> The repository is the source of the dotfiles that it provides, including the VS Code settings.
+> `install.sh` installs their current versions, so updates to the repository apply after a restore.
+> The release installer skips a file that is newer at the destination, so a restored copy installed in place would block the update of that file.
+> Local additions, such as an extra kitty theme, do not conflict with the repository and are restored in place.
+
+After the installation, `restore.sh` compares the previous copies with the installed versions and writes the result to `COMPARISON.txt` in the folder of the previous copies.
+The comparison depends on the format of each file, as the table below lists.
+
+| Format                                                                                            | Comparison                                                                         |
+| ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| JSON, and JSON with comments and trailing commas (`.json`, `.jsonc`, `.json5`, `.code-workspace`) | By key and value: strict JSON first, then [json5](https://pypi.org/project/json5/) |
+| TOML                                                                                              | By key and value, with the standard library's `tomllib`                            |
+| YAML                                                                                              | By key and value, with [PyYAML](https://pypi.org/project/PyYAML/)                  |
+| Other text                                                                                        | Line by line, as a unified diff                                                    |
+| Binary files, such as `dconf/user`                                                                | Equality only                                                                      |
+
+A comparison by key ignores key order, indentation, commas and comments.
+It reports each changed value with its key path, such as `[python] > editor.defaultFormatter`, and each key that only one of the versions contains.
+The comparison runs with uv when it is installed, and otherwise with the Python environment of `install.sh`, which includes json5 and PyYAML.
 
 ```sh
-mkdir ~/restored-home && gpg -d home-<user>-<date>.tar.zst.gpg | zstd -d | tar -x -C ~/restored-home
+bash restore.sh --compare ~/.local/share/ubuntu-setup/previous-dotfiles/<date>  # Repeats the comparison
 ```
 
 > [!NOTE]
 > A restored GNOME Keyring unlocks after the next login.
-> Claude Code stores conversations by project path, so a conversation resumes only when its project is restored to the same path, as the project folder item does.
+> Claude Code stores conversations by project path, so a conversation resumes only when its project is restored to the same path, as the folder archive does.
 
 ### Reinstalling Ubuntu
 
-On Ubuntu, the main screen offers a switch that prepares an unattended reinstall of Ubuntu Desktop with Ubuntu's [autoinstall](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html) format.
+On Ubuntu, the purpose step offers to prepare an unattended reinstall of Ubuntu Desktop with Ubuntu's [autoinstall](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html) format.
 The reinstall screen then requests the following additional settings.
 
 - The disk to install to.
   The disk is erased, and the selection is confirmed by typing a six-digit code that the screen shows.
   Each selection of a disk generates a new code.
   The disk that holds the destination partition is not offered.
-- A partition on another disk as the destination, selected on the main screen.
+- A partition on another disk as the destination, selected in the destination step.
   The partition requires at least 8 GiB and one of the file systems NTFS, ext4, exFAT, Btrfs, XFS or VFAT.
 - The hostname, user name, full name, password, locale, time zone and keyboard layout.
   The defaults are those of the current system.
 
-The home folder archive is preselected for a reinstall.
 `backup.py` writes `autoinstall.yaml` beside the backup.
 The configuration selects the install disk by serial number, so the installer aborts when that disk is absent instead of installing to another disk.
-Its late-commands copy the bundle, the project folder archive and `restore.sh` into `~/ubuntu-setup-backup` on the new system, and set zsh as the login shell.
+Its late-commands copy the bundle, the folder archive and `restore.sh` into `~/ubuntu-setup-backup` on the new system, and set zsh as the login shell.
 With `--firmware DIR`, `backup.py` also stages the subdirectories of a linux-firmware-style folder, and the late-commands add each file that the installed system lacks.
 
 To install, follow these steps.

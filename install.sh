@@ -889,7 +889,7 @@ unset _vsc
 
 ohai "Installing Python packages"
 $PIP_INSTALL numpy matplotlib xarray dask netcdf4 astropy scipy \
-             scikit-image natsort fortls ipykernel jupyter ruff ty
+             scikit-image natsort fortls ipykernel jupyter ruff ty json5 pyyaml
 $PIP_INSTALL "skmpython@git+https://github.com/sunipkm/skmpython"
 
 # -- VS Code -------------------------------------------------------------------
