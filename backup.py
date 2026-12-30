@@ -44,7 +44,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, TypeVar
 
 REPO = Path(__file__).resolve().parent
 REQUIREMENTS = REPO / "requirements.txt"
@@ -105,6 +105,7 @@ from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen, Screen
+from textual.widget import Widget
 from textual.widgets import (
     Button,
     Footer,
@@ -119,6 +120,8 @@ from textual.widgets import (
     Tree,
 )
 from textual.widgets.tree import TreeNode
+
+WidgetT = TypeVar("WidgetT", bound=Widget)
 
 MOUNT_POINT = Path("/mnt/ubuntu-setup-backup")
 BACKUP_FS = {"ntfs", "ext4", "exfat", "btrfs", "xfs", "vfat"}
@@ -234,11 +237,16 @@ def output_or_empty(cmd: list[str]) -> str:
 
 def human(n: float) -> str:
     """Format a size in bytes with a binary unit."""
-    for unit in ("B", "K", "M", "G", "T"):
-        if n < 1024 or unit == "T":
-            return f"{n:.0f}{unit}" if unit in "BK" else f"{n:.1f}{unit}"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KiB") else f"{n:.1f} {unit}"
         n /= 1024
     return str(n)
+
+
+def plural(n: int, one: str, many: str) -> str:
+    """Return the singular or plural form of a noun for a count."""
+    return one if n == 1 else many
 
 
 def mounts(dev: dict) -> list[str]:
@@ -264,14 +272,14 @@ def block_devices() -> list[dict]:
 def describe_disk(d: dict) -> str:
     """A one-line description of a disk."""
     model = (d.get("model") or "unknown model").strip()
-    return f"{d['path']:<14} {human(d['size']):>7}  {model}  [{d.get('serial') or 'no serial'}]"
+    return f"{d['path']:<14} {human(d['size']):>9}  {model}  [{d.get('serial') or 'no serial'}]"
 
 
 def describe_parts(d: dict) -> str:
     """A description of the partitions of a disk, one per line."""
     lines = []
     for p in d.get("children") or []:
-        bits = [f"{p['name']:<12}", f"{human(p['size']):>7}", p.get("fstype") or "-"]
+        bits = [f"{p['name']:<12}", f"{human(p['size']):>9}", p.get("fstype") or "-"]
         if p.get("label"):
             bits.append(f"'{p['label']}'")
         if mounts(p):
@@ -933,11 +941,14 @@ class ProjectSelection:
             repos, unsafe = self.repo_counts[key]
             if unsafe:
                 text.append(
-                    f"  {unsafe}/{repos} repos with local work",
+                    f"  {unsafe} of {repos} {plural(repos, 'repository', 'repositories')} with local work",
                     style="dim" if dim else "yellow",
                 )
             else:
-                text.append(f"  {repos} repos, clean and pushed", style="dim green")
+                text.append(
+                    f"  {repos} {plural(repos, 'repository', 'repositories')}, clean and pushed",
+                    style="dim green",
+                )
         return text
 
     def untick_recoverable(self) -> int:
@@ -978,10 +989,10 @@ class CodesTree(Tree[tuple[str, ...]]):
     """A tree of the project folder in which folders are selected for the backup."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("space", "toggle_selected", "Tick folder"),
-        Binding("right", "open_folder", "Open"),
-        Binding("left", "close_folder", "Close"),
-        Binding("u", "untick_clean", "Untick clean repos"),
+        Binding("space", "toggle_selected", "Tick Folder"),
+        Binding("right", "open_folder", "Open Folder"),
+        Binding("left", "close_folder", "Close Folder"),
+        Binding("u", "untick_clean", "Untick Clean Repositories"),
     ]
 
     class Changed(Message):
@@ -1097,13 +1108,27 @@ class BackupScreen(Screen):
         """Open the next screen; each screen with a Next button overrides it."""
 
 
-def nav_buttons(first: bool = False) -> Horizontal:
-    """The Quit, Back and Next buttons of a step; the first step has no Back."""
+def with_tooltip(widget: WidgetT, tooltip: str) -> WidgetT:
+    """Return a widget with a tooltip, for widgets whose constructor lacks one."""
+    widget.tooltip = tooltip
+    return widget
+
+
+def nav_buttons(first: bool = False, next_button: Button | None = None) -> Vertical:
+    """The error line and the Quit, Back and Next buttons of a step.
+
+    The first step has no Back. The error line shows validation errors in
+    place, above the buttons.
+    """
     buttons = [Button("Quit", variant="error", id="quit")]
     if not first:
         buttons.append(Button("Back", id="back"))
-    buttons.append(Button("Next", variant="primary", id="next"))
-    return Horizontal(*buttons, classes="buttons")
+    buttons.append(next_button or Button("Next", variant="primary", id="next"))
+    return Vertical(
+        Static("", id="error", classes="error"),
+        Horizontal(*buttons, classes="buttons"),
+        classes="nav",
+    )
 
 
 class StepScreen(BackupScreen):
@@ -1116,7 +1141,9 @@ class StepScreen(BackupScreen):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Hide and disable Back on the first step."""
-        return not (action == "back" and self.is_first())
+        if action == "back" and self.is_first():
+            return False
+        return not (action == "next" and self.STEP == "review")
 
     def action_back(self) -> None:
         """Return to the previous step."""
@@ -1126,23 +1153,25 @@ class StepScreen(BackupScreen):
         """Whether this screen is the first step."""
         return self.STEP == next(iter(self.state.steps()))
 
+    def show_error(self, message: str) -> None:
+        """Show a validation error in place, above the buttons."""
+        error = self.query_one("#error", Static)
+        error.update(message)
+        error.display = True
+
 
 class StartScreen(StepScreen):
     """The purpose of the backup: a backup only, or also an Ubuntu reinstall."""
 
     STEP = "start"
+    AUTO_FOCUS = "#purpose"  # The control that receives the keyboard first
 
     def compose(self) -> ComposeResult:
         """Lay out the two purposes."""
         yield Header(show_clock=False)
         with Vertical(classes="page"):
-            yield Label("What do you want to do?", classes="title")
-            yield Static(
-                "Nothing is written until you confirm on the last screen. "
-                "Click an option, or use the arrow keys and Space.",
-                classes="hint",
-            )
-            with RadioSet(id="purpose"):
+            yield Label("Purpose", classes="title")
+            with RadioSet(id="purpose", tooltip="Purpose of the backup"):
                 yield RadioButton(
                     "Back up this machine", value=not self.state.reinstall
                 )
@@ -1165,6 +1194,7 @@ class ItemsScreen(StepScreen):
     """The items to back up."""
 
     STEP = "items"
+    AUTO_FOCUS = "#items"  # The control that receives the keyboard first
 
     def compose(self) -> ComposeResult:
         """Lay out the item list."""
@@ -1178,13 +1208,11 @@ class ItemsScreen(StepScreen):
         yield Header(show_clock=False)
         with Vertical(classes="page"):
             yield Label("Items to back up", classes="title")
-            yield Static(
-                "Click an item, or move with the arrow keys and press Space, to tick or "
-                "untick it. Everything is encrypted with one passphrase.",
-                classes="hint",
-            )
-            yield SelectionList[str](
-                *[(i.label, i.key, checked(i)) for i in st.items], id="items"
+            yield with_tooltip(
+                SelectionList[str](
+                    *[(i.label, i.key, checked(i)) for i in st.items], id="items"
+                ),
+                "Items written to the encrypted bundle",
             )
             yield nav_buttons(first=self.is_first())
         yield Footer()
@@ -1199,6 +1227,7 @@ class ProjectsScreen(StepScreen):
     """The folders of the project folder to back up."""
 
     STEP = "projects"
+    AUTO_FOCUS = "#codes"  # The control that receives the keyboard first
 
     def compose(self) -> ComposeResult:
         """Lay out the folder tree."""
@@ -1206,15 +1235,11 @@ class ProjectsScreen(StepScreen):
         yield Header(show_clock=False)
         with Vertical(classes="page"):
             yield Label("", id="codes-title", classes="title")
-            yield Static(
-                "Click a folder, or press Space, to tick or untick it. Click the arrow, "
-                "or press the Right and Left keys, to open or close it. Press U to untick "
-                "every repository that is clean and pushed, since its remote holds it. "
-                "Hidden folders start unticked: the item list covers their credentials.",
-                classes="hint",
-            )
             if st.selection is not None:
-                yield CodesTree(st.selection, id="codes")
+                yield with_tooltip(
+                    CodesTree(st.selection, id="codes"),
+                    "Folders written to the folder archive; hidden folders start unticked",
+                )
             yield nav_buttons(first=self.is_first())
         yield Footer()
 
@@ -1229,8 +1254,8 @@ class ProjectsScreen(StepScreen):
             return
         chosen, total, git = sel.size()
         self.query_one("#codes-title", Label).update(
-            f"Folders in {sel.root_name}: {human(chosen)} of {human(total)} "
-            f"selected (.git {human(git)})"
+            f"Folders in {sel.root_name}: {human(chosen)} of {human(total)} ticked "
+            f"(.git {human(git)})"
         )
 
     def on_codes_tree_changed(self, _: CodesTree.Changed) -> None:
@@ -1246,6 +1271,7 @@ class DestinationScreen(StepScreen):
     """Where the backup is written."""
 
     STEP = "destination"
+    AUTO_FOCUS = "#dest"  # The control that receives the keyboard first
 
     def compose(self) -> ComposeResult:
         """Lay out the destination choice."""
@@ -1262,19 +1288,25 @@ class DestinationScreen(StepScreen):
         yield Header(show_clock=False)
         with Vertical(classes="page"):
             yield Label("Destination", classes="title")
-            yield Static(
-                "A reinstall requires a partition on a disk other than the install disk; "
-                "the installer reads the backup from it."
-                if st.reinstall
-                else "A folder, or a partition that the script mounts with sudo.",
-                classes="hint",
-            )
             if options:
-                yield Select(options, value=current, allow_blank=False, id="dest")
+                yield Select(
+                    options,
+                    value=current,
+                    allow_blank=False,
+                    id="dest",
+                    tooltip="Partition on another disk, from which the installer reads the backup"
+                    if st.reinstall
+                    else "Folder or partition that receives the backup; a partition is mounted with sudo",
+                )
             else:
                 yield Static("[b red]No partition can hold the backup.[/]")
             folder = st.destination.folder if st.destination else None
-            yield Input(str(folder or st.default_folder), id="folder")
+            yield Label("Folder", id="folder-label")
+            yield Input(
+                str(folder or st.default_folder),
+                id="folder",
+                tooltip="Folder that receives the backup",
+            )
             yield nav_buttons(first=self.is_first())
         yield Footer()
 
@@ -1290,19 +1322,21 @@ class DestinationScreen(StepScreen):
         """Show the folder field only when "A folder" is selected."""
         selects = self.query("#dest")
         value = self.query_one("#dest", Select).value if selects else None
-        self.query_one("#folder", Input).display = value == "folder"
+        shown = value == "folder"
+        self.query_one("#folder", Input).display = shown
+        self.query_one("#folder-label", Label).display = shown
 
     def action_next(self) -> None:
         """Record the destination and open the next step."""
         st = self.state
         if not self.query("#dest"):
-            self.notify("No partition can hold the backup.", severity="error")
+            self.show_error("No partition can hold the backup.")
             return
         value = self.query_one("#dest", Select).value
         if value == "folder":
             folder = self.query_one("#folder", Input).value.strip()
             if not folder:
-                self.notify("A destination folder is required.", severity="error")
+                self.show_error("A destination folder is required.")
                 return
             st.destination = Destination(None, Path(folder).expanduser())
         else:
@@ -1314,15 +1348,16 @@ class DestinationScreen(StepScreen):
 SCREENS: dict[str, Callable[[], Screen]] = {}  # Filled after the classes are defined
 
 
+# (field, label, hidden input, tooltip)
 IDENTITY_FIELDS = [
-    ("hostname", "Hostname", False),
-    ("username", "User name", False),
-    ("realname", "Full name", False),
-    ("password", "Password", True),
-    ("password2", "Confirm password", True),
-    ("locale", "Locale", False),
-    ("timezone", "Time zone", False),
-    ("keyboard", "Keyboard layout", False),
+    ("hostname", "Hostname", False, "Hostname of the new system"),
+    ("username", "User name", False, "User name of the new system"),
+    ("realname", "Full name", False, "Full name of the user"),
+    ("password", "Password", True, "Password of the user, stored as a SHA-512 hash"),
+    ("password2", "Confirm password", True, "The password, repeated"),
+    ("locale", "Locale", False, "Locale, such as en_US.UTF-8"),
+    ("timezone", "Time zone", False, "Time zone, such as America/New_York"),
+    ("keyboard", "Keyboard layout", False, "Keyboard layout, such as us"),
 ]
 
 
@@ -1330,6 +1365,7 @@ class ReinstallScreen(StepScreen):
     """Install disk and identity of the reinstalled system."""
 
     STEP = "reinstall"
+    AUTO_FOCUS = "#disk"  # The control that receives the keyboard first
 
     def compose(self) -> ComposeResult:
         """Lay out the disk selection and the identity fields."""
@@ -1359,15 +1395,22 @@ class ReinstallScreen(StepScreen):
             )
             yield Static("", id="parts")
             yield Label("", id="challenge-label")
-            yield Input(placeholder="Confirmation code", max_length=6, id="challenge")
+            yield Input(
+                placeholder="Confirmation code",
+                max_length=6,
+                id="challenge",
+                tooltip="Code shown above, which confirms the install disk",
+            )
             yield Label("New system", classes="title")
-            for field_id, label, password in IDENTITY_FIELDS:
+            for field_id, label, password, tip in IDENTITY_FIELDS:
                 yield Label(label)
-                yield Input(defaults.get(field_id, ""), password=password, id=field_id)
-            with Horizontal(classes="buttons"):
-                yield Button("Quit", variant="error", id="quit")
-                yield Button("Back", id="back")
-                yield Button("Next", variant="primary", id="next")
+                yield Input(
+                    defaults.get(field_id, ""),
+                    password=password,
+                    id=field_id,
+                    tooltip=tip,
+                )
+            yield nav_buttons()
         yield Footer()
 
     challenge = ""
@@ -1389,9 +1432,9 @@ class ReinstallScreen(StepScreen):
         self.challenge = f"{secrets.randbelow(10**6):06d}"
         self.query_one("#challenge", Input).value = ""
         self.query_one("#challenge-label", Label).update(
-            f"Type [b]{self.challenge}[/] to confirm that {escape(disk['path'])} is erased"
+            f"Confirmation code [b]{self.challenge}[/] for erasing {escape(disk['path'])}"
             if disk
-            else "Select an install disk"
+            else "No install disk is selected."
         )
 
     def selected_disk(self) -> dict | None:
@@ -1433,7 +1476,7 @@ class ReinstallScreen(StepScreen):
         disk = self.selected_disk()
         values = {
             f: self.query_one(f"#{f}", Input).value.strip()
-            for f, _, _ in IDENTITY_FIELDS
+            for f, _, _, _ in IDENTITY_FIELDS
         }
         error = None
         if disk is None:
@@ -1455,7 +1498,7 @@ class ReinstallScreen(StepScreen):
                 "Unknown time zone; timedatectl list-timezones lists the valid names."
             )
         if error or disk is None:
-            self.notify(error or "An install disk is required.", severity="error")
+            self.show_error(error or "An install disk is required.")
             return
         st = self.state
         st.target = disk
@@ -1475,22 +1518,26 @@ class PassphraseScreen(StepScreen):
     """The passphrase that encrypts the backup."""
 
     STEP = "passphrase"
+    AUTO_FOCUS = "#pass1"  # The control that receives the keyboard first
 
     def compose(self) -> ComposeResult:
         """Lay out the two passphrase fields."""
         yield Header(show_clock=False)
         with Vertical(id="narrow"):
             yield Label("Backup passphrase", classes="title")
-            yield Static(
-                "The bundle and the archives are encrypted with AES-256. "
-                "Restoring them requires this passphrase."
+            yield Label("Passphrase")
+            yield Input(
+                password=True,
+                id="pass1",
+                tooltip="Passphrase that encrypts the bundle and the folder archive with AES-256",
             )
-            yield Input(password=True, placeholder="Passphrase", id="pass1")
-            yield Input(password=True, placeholder="Confirm passphrase", id="pass2")
-            with Horizontal(classes="buttons"):
-                yield Button("Quit", variant="error", id="quit")
-                yield Button("Back", id="back")
-                yield Button("Next", variant="primary", id="next")
+            yield Label("Confirm passphrase")
+            yield Input(
+                password=True,
+                id="pass2",
+                tooltip="The passphrase, repeated",
+            )
+            yield nav_buttons()
         yield Footer()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -1504,10 +1551,10 @@ class PassphraseScreen(StepScreen):
         """Validate the passphrase and open the review screen."""
         p1 = self.query_one("#pass1", Input).value
         if not p1:
-            self.notify("A passphrase is required.", severity="error")
+            self.show_error("A passphrase is required.")
             return
         if p1 != self.query_one("#pass2", Input).value:
-            self.notify("The passphrases do not match.", severity="error")
+            self.show_error("The passphrases do not match.")
             return
         self.state.passphrase = p1
         self.state.go_next(self.STEP)
@@ -1517,6 +1564,7 @@ class ReviewScreen(StepScreen):
     """The summary of the choices and the final confirmation."""
 
     STEP = "review"
+    AUTO_FOCUS = "#write"  # The control that receives the keyboard first
 
     def compose(self) -> ComposeResult:
         """Lay out the summary and the buttons."""
@@ -1543,24 +1591,20 @@ class ReviewScreen(StepScreen):
         lines += [f"  {escape(i.label)}" for i in plan.items]
         if not plan.items:
             lines.append("  [red]None[/]")
-        lines.append("")
-        lines.append(
-            "The backup is written after this screen closes. Progress, and any "
-            "prompt for a GPG key passphrase, appear in the terminal."
-        )
         yield Header(show_clock=False)
         with VerticalScroll(id="narrow"):
             yield Label("Review", classes="title")
             yield Static("\n".join(lines))
-            with Horizontal(classes="buttons"):
-                yield Button("Quit", variant="error", id="quit")
-                yield Button("Back", id="back")
-                yield Button(
-                    "Write the backup",
+            yield nav_buttons(
+                next_button=Button(
+                    "Write Backup",
                     variant="success",
                     id="write",
                     disabled=not plan.items,
+                    tooltip="Writes the backup; progress and any GPG key passphrase prompt "
+                    "appear in the terminal",
                 )
+            )
         yield Footer()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -1599,8 +1643,8 @@ class QuitScreen(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         """Lay out the question and the two buttons."""
         with Vertical(id="dialog"):
-            yield Label("[b]Quit without writing the backup?[/]")
-            yield Static("Nothing has been written yet.")
+            yield Label("[b]Quit Without Writing the Backup?[/]")
+            yield Static("Nothing has been written.")
             with Horizontal(classes="buttons"):
                 yield Button("Quit", variant="error", id="confirm-quit")
                 yield Button("Continue", variant="primary", id="continue")
@@ -1621,7 +1665,7 @@ class QuitScreen(ModalScreen[bool]):
 class BackupApp(App[Plan | None]):
     """The interactive selection of what to back up and where."""
 
-    TITLE = "ubuntu-setup backup"
+    TITLE = "ubuntu-setup Backup"
     ENABLE_COMMAND_PALETTE = False
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+q", "request_quit", "Quit", priority=True),
@@ -1630,7 +1674,8 @@ class BackupApp(App[Plan | None]):
     CSS = """
     .page { padding: 0 2; height: 1fr; }
     .title { text-style: bold; color: $accent; margin-top: 1; }
-    .hint { color: $text-muted; margin-bottom: 1; }
+    .error { color: $error; text-style: bold; display: none; height: auto; }
+    .nav { height: auto; margin-top: 1; }
     #items, #codes { height: 1fr; }
     #purpose { margin-top: 1; }
     #narrow { padding: 0 2; }
@@ -1713,7 +1758,7 @@ class BackupApp(App[Plan | None]):
                     Item(
                         "projects",
                         f"Folders in {self.selection.root_name} "
-                        f"({human(chosen)} selected)",
+                        f"({human(chosen)} ticked)",
                         scan=self.selection.selected_scan(),
                     )
                 )

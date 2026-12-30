@@ -46,10 +46,11 @@ The script presents a text user interface with one step per screen, in the follo
 | Destination | A folder, or a partition that the script mounts with sudo; only partitions for a reinstall |
 | Reinstall   | The install disk and the identity of the new system; shown only for a reinstall            |
 | Passphrase  | The passphrase that encrypts the backup, entered twice                                     |
-| Review      | The summary of the choices, with the button **Write the backup**                           |
+| Review      | The summary of the choices, with the button **Write Backup**                               |
 
 The header states the current step, such as "Step 2 of 5: items to back up".
 Every step has the buttons **Quit**, **Back** and **Next**, and the mouse operates every control.
+Each control shows a tooltip that states its value, the footer lists the keys of the step, and validation errors appear above the buttons.
 The keyboard operates them as well: Tab moves between controls, Ctrl+N opens the next step, Escape returns to the previous step, and Ctrl+Q quits.
 Quitting asks for confirmation and writes nothing.
 The backup is written after the review step closes, in the terminal, where gpg can request the passphrase of a GPG key.
@@ -124,12 +125,12 @@ The heading states the size of the selection and the size of its `.git` folders.
 The following lines are an example.
 
 ```text
-[-] ~  56.4G of 119.0G  9/61 repos with local work
-├── [x] Codes  35.7G  9/47 repos with local work
-│   ├── [x] ubuntu-setup  37.2M  [git] 3 changed, 1 unpushed
-│   ├── [ ] kicad  6.7G  [git] clean, pushed
+[-] ~  56.4 GiB of 119.0 GiB  9 of 61 repositories with local work
+├── [x] Codes  35.7 GiB  9 of 47 repositories with local work
+│   ├── [x] ubuntu-setup  37.2 MiB  [git] 3 changed, 1 unpushed
+│   ├── [ ] kicad  6.7 GiB  [git] clean, pushed
 ...
-├── [ ] .local  35.4G  5 repos, clean and pushed
+├── [ ] .local  35.4 GiB  5 repositories, clean and pushed
 ```
 
 The key U unticks every repository that is clean, has no unpushed commits or stashes, and tracks an upstream on every branch, because a clone of its remote restores it.
