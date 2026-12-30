@@ -1819,8 +1819,8 @@ mkdir -p /mnt/backup-src
 if mount -t {fstype} -o ro UUID={uuid} /mnt/backup-src 2>/dev/null; then
   if [ -d "$SRC" ]; then
     mkdir -p "$DST"
-    cp -v "$SRC"/*.bundle.gpg "$SRC"/*.files.tar.zst.gpg "$SRC"/restore.sh "$DST"/ \
-      2>/dev/null || true
+    cp -v "$SRC"/*.bundle.gpg "$SRC"/*.files.tar.zst.gpg "$SRC"/restore.sh \
+      "$SRC"/README.md "$DST"/ 2>/dev/null || true
     # Additional firmware: added only where the installed system lacks the file.
     if [ -d "$SRC/firmware" ]; then
       cp -rnv "$SRC"/firmware/. /target/usr/lib/firmware/
@@ -2119,6 +2119,185 @@ def write_autoinstall(plan: Plan, dest: Path) -> None:
     print(path)
 
 
+FS_NAMES = {
+    "ntfs": "NTFS",
+    "vfat": "VFAT",
+    "exfat": "exFAT",
+    "btrfs": "Btrfs",
+    "xfs": "XFS",
+}
+
+
+def markdown_table(header: list[str], rows: list[list[str]]) -> list[str]:
+    """Return the lines of a Markdown table with aligned columns."""
+    widths = [max(len(r[i]) for r in [header, *rows]) for i in range(len(header))]
+
+    def line(cells: list[str]) -> str:
+        return (
+            "| "
+            + " | ".join(c.ljust(w) for c, w in zip(cells, widths, strict=True))
+            + " |"
+        )
+
+    return [
+        line(header),
+        "| " + " | ".join("-" * w for w in widths) + " |",
+        *map(line, rows),
+    ]
+
+
+def write_readme(plan: Plan, dest: Path, failures: list[str]) -> Path:
+    """Write README.md, which describes the backup and how to restore it, beside the backup.
+
+    The README follows the documentation style of the repository: it states its
+    audience first, uses one sentence per line, and lists procedures as steps.
+    """
+    host, user = socket.gethostname(), getpass.getuser()
+    written = time.strftime("%Y-%m-%d %H:%M")
+    roles = {
+        ".bundle.gpg": "The items listed below, encrypted with AES-256",
+        ".files.tar.zst.gpg": "The ticked folders, encrypted with the same passphrase",
+        "restore.sh": "The restore script",
+        "autoinstall.yaml": "The configuration of the unattended reinstall, with the "
+        "password hash without encryption",
+        "firmware": "Additional firmware for the reinstalled system",
+    }
+
+    def role(name: str) -> str:
+        return next((r for suffix, r in roles.items() if name.endswith(suffix)), "")
+
+    files: list[list[str]] = []
+    for path in sorted(dest.iterdir()):
+        if path.name == "README.md" or not role(path.name):
+            continue
+        size = human(path.stat().st_size) if path.is_file() else "Folder"
+        files.append([f"`{path.name}`", size, role(path.name)])
+    files.append(["`README.md`", "", "This document"])
+    items = [f"- {i.label}" for i in plan.items if i.key != "projects"]
+    folders = next((i for i in plan.items if i.key == "projects"), None)
+
+    lines = [
+        f"# Backup of `{host}`",
+        "",
+        "This document is intended for the person who restores this backup, "
+        + (
+            "after the unattended reinstall of Ubuntu that it prepares."
+            if plan.target
+            else "on a new machine or on the same machine."
+        ),
+        (
+            f"The backup was written by `backup.py` of ubuntu-setup on {written}, "
+            f"from the machine `{host}` and the user `{user}`."
+        ),
+        "Restoring it requires the passphrase that was set when it was written.",
+        "",
+        "## Contents",
+        "",
+        *markdown_table(["File", "Size", "Contents"], files),
+        "",
+        "The bundle holds the following items.",
+        "",
+        *(items or ["- None"]),
+        "",
+    ]
+    if folders is not None and folders.scan is not None:
+        repos = len(folders.scan.repositories)
+        lines += [
+            (
+                f"The folder archive holds {len(folders.scan.entries):,} "
+                f"{plural(len(folders.scan.entries), 'file', 'files')} "
+                f"({human(folders.scan.work_size + folders.scan.git_size)} before compression) "
+                f"from {repos} Git {plural(repos, 'repository', 'repositories')} and other folders."
+            ),
+            "It omits the files that Git ignores.",
+            "",
+        ]
+    if failures:
+        lines += [
+            "> [!CAUTION]",
+            f"> The following parts of the backup failed: {', '.join(failures)}.",
+            "> They are absent from this folder.",
+            "",
+        ]
+    if plan.target and plan.identity and plan.destination.partition:
+        t, ident, part = plan.target, plan.identity, plan.destination.partition
+        fstype = MOUNT_TYPE.get(part["fstype"], part["fstype"])
+        lines += [
+            "## Reinstalling Ubuntu",
+            "",
+            (
+                f"The installer erases the disk {(t.get('model') or '').strip()} "
+                f"(serial number `{t['serial']}`) and installs Ubuntu for the user `{ident.username}` "
+                f"on the host `{ident.hostname}`."
+            ),
+            "It aborts when that disk is absent.",
+            "",
+            "1. Boot the Ubuntu installer image, for example from a Ventoy drive.",
+            (
+                f"2. Mount the partition that holds this folder read-only (file system "
+                f"{FS_NAMES.get(part['fstype'], part['fstype'])}, UUID `{part['uuid']}`)."
+            ),
+            "",
+            "   ```sh",
+            "   sudo mkdir -p /mnt/b",
+            f"   sudo mount -t {fstype} -o ro UUID={part['uuid']} /mnt/b",
+            "   ```",
+            "",
+            (
+                "3. On the **Automated installation** screen of the installer, enter "
+                f"`file:///mnt/b/{plan.name}/autoinstall.yaml`."
+            ),
+            (
+                "   If the installer accepts only HTTP or HTTPS addresses, run "
+                f"`python3 -m http.server` in `/mnt/b/{plan.name}` and enter "
+                "`http://127.0.0.1:8000/autoinstall.yaml` instead."
+            ),
+            "4. After the installation, log in.",
+            (
+                "   The installer has copied the bundle, the folder archive, `restore.sh` and "
+                "this document to `~/ubuntu-setup-backup`."
+            ),
+            "5. Run the restore script, and enter the passphrase of the backup.",
+            "",
+            "   ```sh",
+            "   bash ~/ubuntu-setup-backup/restore.sh",
+            "   ```",
+            "",
+            "> [!WARNING]",
+            "> `autoinstall.yaml` holds the password hash without encryption.",
+            "> Delete it from this folder after the installation.",
+            "",
+        ]
+    else:
+        lines += [
+            "## Restoring the Backup",
+            "",
+            "1. Copy this folder to the machine to restore, or connect the disk that holds it.",
+            "2. Run the restore script in this folder, and enter the passphrase of the backup.",
+            "",
+            "   ```sh",
+            "   bash restore.sh               # Restores, then runs the installation",
+            "   bash restore.sh --no-install  # Restores only",
+            "   ```",
+            "",
+        ]
+    lines += [
+        "## After the Restore",
+        "",
+        (
+            "- `restore.sh` saves the backed-up copies of the dotfiles that the repository "
+            "provides in `~/.local/share/ubuntu-setup/previous-dotfiles/`, and writes "
+            "`COMPARISON.txt` there."
+        ),
+        "- A restored GNOME Keyring unlocks after the next login.",
+        "- The GPG keys keep their passphrases, which gpg-agent requests at first use.",
+        "",
+    ]
+    readme = dest / "README.md"
+    readme.write_text("\n".join(lines))
+    return readme
+
+
 def execute(plan: Plan) -> int:
     """Write the backup."""
     dest_part = plan.destination.partition
@@ -2168,39 +2347,21 @@ def execute(plan: Plan) -> int:
             say(f"Failed: {e}", "bold red")
             failures.append(label)
 
+    step("README.md")
+    readme = write_readme(plan, dest, failures)
+    print(readme)
     subprocess.run(["sync"], check=False)
     step("Done")
     subprocess.run(["ls", "-la", str(dest)], check=False)
     if failures:
         say(f"\nFailed: {', '.join(failures)}", "bold red")
-    unmount = (
-        f" Then unmount the partition with: sudo umount {MOUNT_POINT}"
-        if mounted_here
-        else ""
-    )
-    if plan.target:
+    if mounted_here:
         say(
-            f"""
-Next steps:
-  1. Verify the files listed above.{unmount}
-  2. Boot the Ubuntu installer image and mount {dest_part["path"] if dest_part else ""} read-only,
-     for example at /mnt/b.
-  3. On the "Automated installation" screen, enter:
-       file:///mnt/b/{plan.name}/autoinstall.yaml
-     If the installer accepts only HTTP addresses, run "python3 -m http.server" in that folder
-     and enter http://127.0.0.1:8000/autoinstall.yaml instead.
-  4. After the first login, run: bash ~/ubuntu-setup-backup/restore.sh
-  5. Delete autoinstall.yaml after the installation; it holds the password hash.""",
+            f"\nUnmount the partition after verifying the files: sudo umount {MOUNT_POINT}",
             "",
         )
-    else:
-        say(
-            f"""
-Next steps:
-  1. Verify the files listed above.{unmount}
-  2. On the new machine, run: bash {dest}/restore.sh""",
-            "",
-        )
+    say(f"\nThe instructions for restoring the backup are in {readme}:\n", "bold")
+    say(readme.read_text(), "")
     return 1 if failures else 0
 
 

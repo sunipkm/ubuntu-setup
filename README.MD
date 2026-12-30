@@ -54,6 +54,7 @@ Each control shows a tooltip that states its value, the footer lists the keys of
 The keyboard operates them as well: Tab moves between controls, Ctrl+N opens the next step, Escape returns to the previous step, and Ctrl+Q quits.
 Quitting asks for confirmation and writes nothing.
 The backup is written after the review step closes, in the terminal, where gpg can request the passphrase of a GPG key.
+`backup.py` then writes `README.md` beside the backup, which describes its files and the steps that restore it, and prints the same text in the terminal.
 
 The item list offers the items in the table below that exist on the machine.
 
@@ -142,12 +143,13 @@ The key U unticks every repository that is clean, has no unpushed commits or sta
 
 A backup folder contains the following files.
 
-| File                              | Contents                                               |
-| --------------------------------- | ------------------------------------------------------ |
-| `<host>-<date>.bundle.gpg`        | Every item, encrypted with AES-256                     |
-| `<host>-<date>.files.tar.zst.gpg` | The ticked folders, encrypted with the same passphrase |
-| `restore.sh`                      | A copy of the restore script                           |
-| `autoinstall.yaml`, `firmware/`   | The files of an Ubuntu reinstall, described below      |
+| File                              | Contents                                                      |
+| --------------------------------- | ------------------------------------------------------------- |
+| `<host>-<date>.bundle.gpg`        | Every item, encrypted with AES-256                            |
+| `<host>-<date>.files.tar.zst.gpg` | The ticked folders, encrypted with the same passphrase        |
+| `restore.sh`                      | A copy of the restore script                                  |
+| `README.md`                       | The description of the backup, with the steps that restore it |
+| `autoinstall.yaml`, `firmware/`   | The files of an Ubuntu reinstall, described below             |
 
 ### Restoring a Backup
 
@@ -220,7 +222,7 @@ The reinstall screen then requests the following additional settings.
 
 `backup.py` writes `autoinstall.yaml` beside the backup.
 The configuration selects the install disk by serial number, so the installer aborts when that disk is absent instead of installing to another disk.
-Its late-commands copy the bundle, the folder archive and `restore.sh` into `~/ubuntu-setup-backup` on the new system, and set zsh as the login shell.
+Its late-commands copy the bundle, the folder archive, `restore.sh` and `README.md` into `~/ubuntu-setup-backup` on the new system, and set zsh as the login shell.
 With `--firmware DIR`, `backup.py` also stages the subdirectories of a linux-firmware-style folder, and the late-commands add each file that the installed system lacks.
 
 To install, follow these steps.
