@@ -44,6 +44,42 @@ selected() {
     echo "$output" | grep -qw "$tag"
 }
 
+# -- Helper: turn a typed, pasted or dragged-in path into a plain path ----------
+# Accepts what a shell or a file manager produces: 'My Key.asc', "My Key.asc",
+# My\ Key.asc, ~/..., $HOME/..., and surrounding whitespace. Unquoted spaces are
+# kept. Nothing is evaluated. A path that exists as typed is returned unchanged.
+clean_path() {
+    local p="$1" out="" quote="" c i
+    if [[ -e "$p" ]]; then printf '%s' "$p"; return; fi
+    p="${p#"${p%%[![:space:]]*}"}"
+    p="${p%"${p##*[![:space:]]}"}"
+    if [[ ! -e "$p" ]]; then
+        for (( i = 0; i < ${#p}; i++ )); do
+            c="${p:i:1}"
+            if [[ -n "$quote" ]]; then
+                if [[ "$c" == "$quote" ]]; then quote=""; else out+="$c"; fi
+            elif [[ "$c" == "'" || "$c" == '"' ]]; then
+                quote="$c"
+            elif [[ "$c" == "\\" ]] && (( i + 1 < ${#p} )); then
+                i=$(( i + 1 )); out+="${p:i:1}"
+            else
+                out+="$c"
+            fi
+        done
+        p="$out"
+    fi
+    # The input box starts with "$HOME/": drop it when a full path was pasted
+    # after it.
+    case "$p" in
+        "$HOME//"* | "$HOME/~/"* | "$HOME/\$HOME/"*) [[ -e "$p" ]] || p="${p#"$HOME/"}" ;;
+    esac
+    case "$p" in
+        "~" | "~/"*)          p="$HOME${p:1}" ;;
+        '$HOME' | '$HOME/'*)  p="$HOME${p:5}" ;;
+    esac
+    printf '%s' "$p"
+}
+
 # -- Welcome --------------------------------------------------------------------
 dialog --backtitle "ubuntu-setup configurator" \
     --title " Welcome " \
@@ -107,8 +143,7 @@ if $GPG_IMPORT; then
 "Path to your exported GPG secret-key file (.asc or .gpg):\n\
 (Leave blank to skip GPG import)" \
             10 72 "${GPG_KEY_FILE:-$HOME/}" 2>"$TMP"
-        GPG_KEY_FILE=$(cat "$TMP")
-        GPG_KEY_FILE="${GPG_KEY_FILE/#\~/$HOME}"
+        GPG_KEY_FILE=$(clean_path "$(cat "$TMP")")
         if [[ -z "$GPG_KEY_FILE" ]]; then
             GPG_IMPORT=false
             break
@@ -219,8 +254,7 @@ if $SSH_COPY; then
 "Path to the directory containing your SSH keys:\n\
 (Leave blank to skip)" \
             10 72 "${SSH_SRC_DIR:-$HOME/.ssh}" 2>"$TMP"
-        SSH_SRC_DIR=$(cat "$TMP")
-        SSH_SRC_DIR="${SSH_SRC_DIR/#\~/$HOME}"
+        SSH_SRC_DIR=$(clean_path "$(cat "$TMP")")
         if [[ -z "$SSH_SRC_DIR" ]]; then
             SSH_COPY=false
             break

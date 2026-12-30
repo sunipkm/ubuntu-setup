@@ -893,6 +893,20 @@ $PIP_INSTALL numpy matplotlib xarray dask netcdf4 astropy scipy \
 $PIP_INSTALL "skmpython@git+https://github.com/sunipkm/skmpython"
 
 # -- VS Code -------------------------------------------------------------------
+# VS Code verifies extension signatures with vsce-sign, whose .NET runtime loads
+# libssl.so.3 and aborts without it. Ubuntu 26.10 installs only OpenSSL 4, so
+# every extension install fails there with "UnknownError". The OpenSSL 3 library
+# is still packaged, and installs beside OpenSSL 4.
+ensure_vscode_libssl() {
+    command -v apt-get &>/dev/null || return 0
+    PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null \
+        | grep -F 'libssl.so.3 ' >/dev/null && return 0
+    info "Installing OpenSSL 3, which VS Code needs to verify extensions..."
+    # Subshell: execute_sudo exits on failure, which must not end this script.
+    ( execute_sudo apt-get update -y; execute_sudo apt-get install -y libssl3t64 ) \
+        || warn "Could not install libssl3t64; VS Code extensions may fail to install."
+}
+
 EXTENSIONS_URL="https://raw.githubusercontent.com/sunipkm/ubuntu-setup/master/extensions.txt"
 
 if [[ "$INSTALL_VSCODE" == true ]]; then
@@ -923,6 +937,7 @@ if [[ "$INSTALL_VSCODE" == true ]]; then
                 "$HOME/.local/bin/code"
         fi
     fi
+    ensure_vscode_libssl
     # restore.sh saves the backed-up extension list here when VS Code was not
     # yet installed; it installs the list itself when VS Code was present.
     _RESTORED_EXT="$HOME/.local/share/ubuntu-setup/restored-extensions.txt"
@@ -942,15 +957,19 @@ if [[ "$INSTALL_VSCODE" == true ]]; then
         fi
         _EXT_TOTAL=$(echo "$_EXT_LIST" | wc -l | tr -d ' ')
         _EXT_IDX=0
+        _EXT_FAILED=0
         while IFS= read -r ext; do
             [[ -z "$ext" ]] && continue
             (( _EXT_IDX++ ))
             # Print a progress line: [idx/total] extension-id
             printf "\r\033[K  [%d/%d] %s" "$_EXT_IDX" "$_EXT_TOTAL" "$ext"
-            code --install-extension "$ext" >/dev/null 2>&1 || \
-                { printf "\n"; warn "Failed to install extension: $ext"; }
+            if ! code --install-extension "$ext" >"$WORK_DIR/ext.log" 2>&1 </dev/null; then
+                (( _EXT_FAILED++ ))
+                printf "\n"; warn "Failed to install extension: $ext"
+                grep -vi 'deprecat' "$WORK_DIR/ext.log" | tail -n 3 | sed 's/^/      /' >&2
+            fi
         done <<< "$_EXT_LIST"
-        printf "\r\033[K  Done: %d extension(s) processed.\n" "$_EXT_IDX"
+        printf "\r\033[K  Done: %d extension(s) processed, %d failed.\n" "$_EXT_IDX" "$_EXT_FAILED"
     fi
 fi
 

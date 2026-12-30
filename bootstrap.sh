@@ -1058,6 +1058,20 @@ ensure_python_startup "$USE_UV"
 $PIP_INSTALL numpy matplotlib xarray dask netcdf4 astropy scipy scikit-image natsort fortls ipykernel jupyter
 $PIP_INSTALL "skmpython@git+https://github.com/sunipkm/skmpython"
 
+# VS Code verifies extension signatures with vsce-sign, whose .NET runtime loads
+# libssl.so.3 and aborts without it. Ubuntu 26.10 installs only OpenSSL 4, so
+# every extension install fails there with "UnknownError". The OpenSSL 3 library
+# is still packaged, and installs beside OpenSSL 4.
+ensure_vscode_libssl() {
+    command -v apt-get &>/dev/null || return 0
+    PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null \
+        | grep -F 'libssl.so.3 ' >/dev/null && return 0
+    info "Installing OpenSSL 3, which VS Code needs to verify extensions..."
+    # Subshell: execute_sudo exits on failure, which must not end this script.
+    ( execute_sudo apt-get update -y; execute_sudo apt-get install -y libssl3t64 ) \
+        || warn "Could not install libssl3t64; VS Code extensions may fail to install."
+}
+
 if WSL; then
     if command -v powershell.exe &>/dev/null; then
         info "Installing Visual Studio Code on Windows..."
@@ -1101,9 +1115,10 @@ elif INTERACTIVE; then
         fi
     fi
 
+    ensure_vscode_libssl
     info "Installing VS Code extensions..."
     while read -r line; do
-        code --install-extension "$line"
+        code --install-extension "$line" </dev/null
     done < <(printf '%s\n' "$(curl -fsSL https://raw.githubusercontent.com/sunipkm/ubuntu-setup/master/extensions.txt)")
 fi
 

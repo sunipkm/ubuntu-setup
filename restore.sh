@@ -497,17 +497,35 @@ CONF
 fi
 
 # ── VS Code extensions ─────────────────────────────────────────────────────────
+# VS Code verifies extension signatures with vsce-sign, whose .NET runtime loads
+# libssl.so.3 and aborts without it. Ubuntu 26.10 installs only OpenSSL 4, so
+# every extension install fails there with "UnknownError". The OpenSSL 3 library
+# is still packaged, and installs beside OpenSSL 4.
+ensure_vscode_libssl() {
+    command -v apt-get &>/dev/null || return 0
+    PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null \
+        | grep -F 'libssl.so.3 ' >/dev/null && return 0
+    info "Installing OpenSSL 3, which VS Code needs to verify extensions..."
+    { sudo apt-get update -y >/dev/null; sudo apt-get install -y libssl3t64; } \
+        || warn "Could not install libssl3t64; VS Code extensions may fail to install."
+}
+
 if [[ -f "$PAYLOAD/vscode-extensions.txt" ]]; then
     _code=""
     for _b in code code-insiders codium; do
         command -v "$_b" &>/dev/null && { _code="$_b"; break; }
     done
     if [[ -n "$_code" ]]; then
+        ensure_vscode_libssl
         ohai "Installing VS Code extensions"
         while IFS= read -r _ext || [[ -n "$_ext" ]]; do
             [[ -z "$_ext" ]] && continue
-            "$_code" --install-extension "$_ext" --force >/dev/null 2>&1 \
-                && info "  $_ext" || warn "  Failed to install $_ext"
+            if _out=$("$_code" --install-extension "$_ext" --force 2>&1 </dev/null); then
+                info "  $_ext"
+            else
+                warn "  Failed to install $_ext"
+                grep -vi 'deprecat' <<< "$_out" | tail -n 3 | sed 's/^/      /' >&2
+            fi
         done < "$PAYLOAD/vscode-extensions.txt"
     else
         # install.sh installs VS Code, then the extensions of this saved list.

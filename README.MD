@@ -291,6 +291,7 @@ To install, follow these steps.
 - [Neovim](https://neovim.io/): the latest release binary on Debian, and the distribution package on Arch, Fedora and macOS.
 - [Visual Studio Code](https://code.visualstudio.com/), when the VS Code option is enabled, with the extensions listed in `extensions.txt`.
   The option is enabled by default on interactive systems.
+  - On Ubuntu 26.10, `libssl3t64` is installed as well, because VS Code cannot verify extension signatures with OpenSSL 4 alone.
   - For Python, [Ruff](https://docs.astral.sh/ruff/) formats the code, applies fixes and sorts imports on save.
     The [ty](https://docs.astral.sh/ty/) extension is the language server and type checker.
     The setting `"python.languageServer": "None"` disables Pylance.
