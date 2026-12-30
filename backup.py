@@ -325,6 +325,23 @@ def vscode_binary() -> str | None:
     )
 
 
+def point_pinentry_at_terminal() -> None:
+    """Direct gpg-agent's passphrase prompts to the terminal of this script.
+
+    A terminal pinentry draws on the terminal that GPG_TTY names. Without it,
+    gpg-agent uses the terminal it was started from, which can be another one.
+    A graphical pinentry, such as pinentry-gnome3, is not affected.
+    """
+    if not sys.stdin.isatty():
+        return
+    os.environ["GPG_TTY"] = os.ttyname(sys.stdin.fileno())
+    subprocess.run(
+        ["gpg-connect-agent", "updatestartuptty", "/bye"],
+        capture_output=True,
+        check=False,
+    )
+
+
 def gpg_secret_fingerprints() -> list[str]:
     """The fingerprints of the GPG secret keys."""
     out = output_or_empty(["gpg", "--list-secret-keys", "--with-colons"])
@@ -1992,7 +2009,10 @@ def stage_items(plan: Plan, stage: Path) -> None:
             )
         elif item.key == "gpg":
             fprs = gpg_secret_fingerprints()
-            # gpg may ask for each key's passphrase; the export keeps it protected.
+            # gpg-agent requests each key's passphrase for the export, which
+            # keeps the key protected by it.
+            point_pinentry_at_terminal()
+            say("gpg requests the passphrase of each GPG key for its export.", "bold")
             with (stage / "gpg-secret.asc").open("wb") as fh:
                 subprocess.run(
                     ["gpg", "--armor", "--export-secret-keys", *fprs],

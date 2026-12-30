@@ -164,6 +164,7 @@ It performs the following steps.
    It permits three attempts.
 3. Extracts the folder archive into `$HOME`, without replacing existing files.
 4. Imports the GPG secret keys and the owner trust, and configures Git to sign commits with the key.
+   The keys keep their passphrases, which gpg-agent requests at first use through the system pinentry, or `pinentry-mac` on macOS.
 5. Restores the files under `$HOME`, except the files that the repository's dotfiles provide.
    Credentials, keys, browser profiles and Claude Code data become accessible only to their owner (`chmod -R go-rwx`).
    The backed-up copies of the files that the repository provides are saved in `~/.local/share/ubuntu-setup/previous-dotfiles/<date>/`.

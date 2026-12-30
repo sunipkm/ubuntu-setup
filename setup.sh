@@ -188,24 +188,34 @@ elif MACOS; then
 fi
 
 # ── gpg-agent pinentry ─────────────────────────────────────────────────────────
-# configure.sh imports the GPG secret key; gpg-agent needs a pinentry it can
-# actually show (a GUI one on macOS, since dialog owns the terminal) to ask
-# for the key's passphrase.
+# gpg-agent requests a key's passphrase through a pinentry program when the key
+# is exported or first used, for example to sign a commit. Importing a key
+# requests nothing (GnuPG 2.4). macOS has no default pinentry, so pinentry-mac
+# is configured there. Linux keeps the system default (/usr/bin/pinentry): on
+# Ubuntu desktops, pinentry-gnome3 shows a dialog, and falls back to the
+# terminal without a desktop session. A terminal-only pinentry would make
+# signing fail in programs without a terminal, such as the commit button of
+# VS Code.
 mkdir -p "$HOME/.gnupg" && chmod 700 "$HOME/.gnupg"
+GPG_AGENT_CONF="$HOME/.gnupg/gpg-agent.conf"
 if MACOS; then
     PINENTRY_BIN="$(brew --prefix)/bin/pinentry-mac"
-else
-    PINENTRY_BIN="$(command -v pinentry-curses || command -v pinentry || true)"
-fi
-if [[ -n "$PINENTRY_BIN" && -x "$PINENTRY_BIN" ]]; then
-    GPG_AGENT_CONF="$HOME/.gnupg/gpg-agent.conf"
-    touch "$GPG_AGENT_CONF"
-    if grep -q '^pinentry-program' "$GPG_AGENT_CONF"; then
-        sed -i.bak "s|^pinentry-program.*|pinentry-program $PINENTRY_BIN|" "$GPG_AGENT_CONF" \
-            && rm -f "$GPG_AGENT_CONF.bak"
-    else
-        echo "pinentry-program $PINENTRY_BIN" >> "$GPG_AGENT_CONF"
+    if [[ -x "$PINENTRY_BIN" ]]; then
+        touch "$GPG_AGENT_CONF"
+        if grep -q '^pinentry-program' "$GPG_AGENT_CONF"; then
+            sed -i.bak "s|^pinentry-program.*|pinentry-program $PINENTRY_BIN|" "$GPG_AGENT_CONF" \
+                && rm -f "$GPG_AGENT_CONF.bak"
+        else
+            echo "pinentry-program $PINENTRY_BIN" >> "$GPG_AGENT_CONF"
+        fi
+        gpgconf --kill gpg-agent &>/dev/null || true
     fi
+elif [[ -f "$GPG_AGENT_CONF" ]] \
+        && grep -qE '^pinentry-program .*/pinentry-curses$' "$GPG_AGENT_CONF"; then
+    # Earlier versions of this script configured pinentry-curses. Removing that
+    # line restores the system default; any other pinentry setting is kept.
+    sed -i.bak -E '/^pinentry-program .*\/pinentry-curses$/d' "$GPG_AGENT_CONF" \
+        && rm -f "$GPG_AGENT_CONF.bak"
     gpgconf --kill gpg-agent &>/dev/null || true
 fi
 
